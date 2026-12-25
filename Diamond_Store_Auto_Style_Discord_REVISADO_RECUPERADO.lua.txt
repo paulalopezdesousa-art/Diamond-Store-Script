@@ -1,0 +1,755 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local ModernV2 = loadstring(game:HttpGet("https://robloxui.vercel.app/"))()
+
+-- DIAMOND STORE | Volleyball Legends
+-- Personalizacao visual e avisos opcionais via Discord.
+-- Importante: o mecanismo de roll/rollback foi herdado do arquivo original;
+-- a efetividade dele no jogo NAO e garantida por este script.
+local AUTO_START     = true
+local DEFAULT_TARGET = ""
+local DEFAULT_LIMIT  = 10
+local UI_TIMEOUT     = 1.5 -- maior tolerancia a atualizacoes lentas da interface
+
+local Window = ModernV2:Window({
+    Title = "Diamond Store | Auto Style",
+    Content = "Volleyball Legends  -  Edicao Diamond",
+    Color = Color3.fromRGB(0, 160, 255),
+    Size = UDim2.fromOffset(550, 390),
+    ShowUser = true,
+    Search = true,
+
+    Config = {
+        ConfigFolder = "DiamondStoreConfigs",
+        AutoSave = true,
+        AutoLoad = false, -- estado proprio e a fonte da verdade; impede carregar valores conflitantes
+    },
+})
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local bootTime = os.clock()
+
+--// ====== TRANG THAI + LUU RIENG (de mo len la quay duoc ngay) ======
+local STATE_FILE = "DiamondStore_AutoStyle_state.json"
+
+-- Um webhook e um segredo. Nunca compartilhe o arquivo de estado caso contenha a URL.
+local state = {
+    target = DEFAULT_TARGET,
+    spinType = "Normal",
+    limit = DEFAULT_LIMIT,
+    webhook = "",
+    webhookEnabled = false,
+    rarity = "", -- Opcional: deixe vazio se nao souber a raridade do alvo.
+}
+
+pcall(function()
+    if type(isfile) == "function" and isfile(STATE_FILE) then
+        local data = HttpService:JSONDecode(readfile(STATE_FILE))
+        if type(data) == "table" then
+            if type(data.target) == "string" and data.target ~= "" then state.target = data.target end
+            if data.spinType == "Normal" or data.spinType == "Lucky" then state.spinType = data.spinType end
+            if tonumber(data.limit) then state.limit = math.clamp(math.floor(tonumber(data.limit)), 1, 25) end
+            if type(data.webhook) == "string" then state.webhook = data.webhook end
+            if type(data.webhookEnabled) == "boolean" then state.webhookEnabled = data.webhookEnabled end
+            if type(data.rarity) == "string" then state.rarity = data.rarity end
+        end
+    end
+end)
+
+local function saveState()
+    pcall(function()
+        if type(writefile) == "function" then
+            writefile(STATE_FILE, HttpService:JSONEncode(state))
+        end
+    end)
+end
+
+local autoSpin = false
+local spinType = state.spinType
+local targetStyle = state.target
+local rollbackLimit = state.limit
+local rollRunning = false
+local userStopped = false
+local lastStatus = "Aguardando acao"
+local rollGeneration = 0
+local discordWebhook = state.webhook
+local discordEnabled = state.webhookEnabled
+local targetRarity = state.rarity
+
+--// ====== UTILITARIOS ======
+local function norm(s)
+    return (tostring(s or ""):lower():gsub("[^%w]", ""))
+end
+
+local function sameStyle(a, b)
+    local x, y = norm(a), norm(b)
+    return x ~= "" and x == y
+end
+
+local function notify(title, content, duration)
+    pcall(function()
+        Window:Notify({ Title = title, Content = content, Duration = duration or 3 })
+    end)
+end
+
+local function status(message)
+    lastStatus = tostring(message)
+    print("[Diamond Store] " .. lastStatus)
+end
+
+--// ====== INTEGRACAO DISCORD ======
+-- Nao executa chamada HTTP ate encontrar o alvo EM UM GIRO desta execucao.
+-- O executor precisa disponibilizar uma funcao HTTP POST compatível.
+local function getRequestFunction()
+    if type(request) == "function" then return request end
+    if type(http_request) == "function" then return http_request end
+    if syn and type(syn.request) == "function" then return syn.request end
+    if http and type(http.request) == "function" then return http.request end
+    if fluxus and type(fluxus.request) == "function" then return fluxus.request end
+    return nil
+end
+
+local function trim(value)
+    return tostring(value or ""):match("^%s*(.-)%s*$")
+end
+
+local function validWebhook(url)
+    if type(url) ~= "string" then return false end
+    return url:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+/?%??[%w_=&%-]*$") ~= nil
+        or url:match("^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+/?%??[%w_=&%-]*$") ~= nil
+end
+
+local function getAvatarUrl()
+    -- Discord requer URL publica HTTPS; rbxthumb:// nao funciona no embed.
+    local endpoint = "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds="
+        .. tostring(LocalPlayer.UserId) .. "&size=150x150&format=Png&isCircular=false"
+    local ok, url = pcall(function()
+        local response = game:HttpGet(endpoint)
+        local result = HttpService:JSONDecode(response)
+        local avatar = result and result.data and result.data[1] and result.data[1].imageUrl
+        if type(avatar) == "string" and avatar:match("^https://") then
+            return avatar
+        end
+        return nil
+    end)
+    if ok then return url end
+    return nil
+end
+
+-- Envia APENAS eventos legitimos solicitados: teste manual ou alvo detectado.
+local function sendDiscordNotification(obtainedStyle, isTest)
+    local url = trim(discordWebhook)
+    if not isTest and not discordEnabled then
+        status("Aviso Discord desligado; nada foi enviado")
+        return
+    end
+    if not validWebhook(url) then
+        status("Webhook invalido ou nao configurado")
+        notify("Diamond Store | Discord", "Webhook invalido. Confira a URL na aba Discord.", 5)
+        return
+    end
+    local requestFn = getRequestFunction()
+    if not requestFn then
+        status("O ambiente nao disponibilizou request/http_request para enviar webhook")
+        notify("Diamond Store | Discord", "Seu ambiente nao oferece requisicoes HTTP POST.", 5)
+        return
+    end
+
+    task.spawn(function()
+        local username = tostring(LocalPlayer.Name)
+        local displayName = tostring(LocalPlayer.DisplayName)
+        local rarity = isTest and "Apenas teste" or trim(targetRarity)
+        if rarity == "" then rarity = "Nao informada" end
+        local unix = DateTime.now().UnixTimestamp
+        local avatar = getAvatarUrl()
+        local fields = {
+            { name = "👤 Conta Roblox", value = displayName .. " (@" .. username .. ")", inline = false },
+            { name = "🎯 Estilo obtido", value = isTest and "Teste de conexao (nenhum giro)" or tostring(obtainedStyle), inline = true },
+            { name = "✨ Raridade", value = rarity, inline = true },
+            { name = "🕒 Horario", value = "<t:" .. tostring(unix) .. ":F>", inline = false },
+        }
+        local embed = {
+            title = isTest and "💎 DIAMOND STORE | TESTE DE WEBHOOK" or "💎 DIAMOND STORE | Estilo encontrado!",
+            description = isTest and "Este aviso foi enviado manualmente. Nao indica estilo obtido."
+                or "O estilo selecionado foi identificado em um giro desta execucao.",
+            color = 0x009DFF,
+            url = "https://www.roblox.com/users/" .. tostring(LocalPlayer.UserId) .. "/profile",
+            fields = fields,
+            footer = { text = "Diamond Store • Volleyball Legends" },
+            timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if avatar then embed.thumbnail = { url = avatar } end
+        local payload = HttpService:JSONEncode({
+            username = "Diamond Store",
+            embeds = { embed },
+            allowed_mentions = { parse = {} },
+        })
+        local ok, response = pcall(function()
+            return requestFn({
+                Url = url,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = payload,
+            })
+        end)
+        local httpStatus = nil
+        if ok and type(response) == "table" then
+            httpStatus = tonumber(response.StatusCode or response.Status or response.status)
+        end
+        if httpStatus and httpStatus >= 200 and httpStatus < 300 then
+            status(isTest and "Teste Discord enviado (HTTP " .. httpStatus .. ")"
+                or "Alvo obtido: notificacao enviada ao Discord (HTTP " .. httpStatus .. ")")
+            notify("Diamond Store | Discord", isTest and "Teste recebido pelo Discord!" or "Estilo enviado ao Discord!", 4)
+        else
+            -- NUNCA inclua a URL/token do webhook no console ou nas mensagens.
+            local reason = not ok and "falha na chamada" or ("HTTP " .. tostring(httpStatus or "sem codigo"))
+            status("Falha Discord: " .. reason)
+            notify("Diamond Store | Discord", "Falha ao enviar: " .. reason, 6)
+        end
+    end)
+end
+
+local function sendTargetToDiscord(style)
+    -- Nunca chame isto a menos que tenha ocorrido um giro que confirmou o estilo.
+    sendDiscordNotification(style, false)
+end
+
+--// ESTILO ATUAL
+local function getCurrentStyle()
+    local success, result = pcall(function()
+        return LocalPlayer.PlayerGui
+            .Interface
+            .Lobby
+            .Styles
+            .TopPanel
+            .DisplayName
+            .Text
+    end)
+
+    if success then
+        return result
+    end
+
+    return nil
+end
+
+--// DATA ROLLBACK
+local function dataRollback()
+    local okRemote, Remote = pcall(function()
+        return ReplicatedStorage
+            :WaitForChild("Packages", 4)
+            :WaitForChild("_Index", 4)
+            :WaitForChild("sleitnick_knit@1.7.0", 4)
+            :WaitForChild("knit", 4)
+            :WaitForChild("Services", 4)
+            :WaitForChild("SettingsService", 4)
+            :WaitForChild("RF", 4)
+            :WaitForChild("UpdateKeybind", 4)
+    end)
+    if not okRemote or not Remote then
+        status("Remote usado pelo rollback indisponivel")
+        return false, "Remote indisponivel"
+    end
+
+    local success, err = pcall(function()
+        Remote:InvokeServer(
+            "MouseButton1",
+            true,
+            "Spike\xE2\x80\x8B\x8F"
+        )
+    end)
+
+    if success then
+        status("Chamada de rollback executada; reversao dos dados NAO confirmada")
+    else
+        status("Erro ao chamar rollback: " .. tostring(err))
+    end
+    return success, err
+end
+
+--// LAY REMOTE ROLL 1 LAN (khong tim lai moi luot)
+local function getRollRemote(timeout)
+    local ok, remote = pcall(function()
+        local svc = ReplicatedStorage
+            :WaitForChild("Packages", timeout)
+            :WaitForChild("_Index", timeout)
+            :WaitForChild("sleitnick_knit@1.7.0", timeout)
+            :WaitForChild("knit", timeout)
+            :WaitForChild("Services", timeout)
+            :WaitForChild("StyleService", timeout)
+        local RF = svc:WaitForChild("RF", timeout)
+        return RF:WaitForChild("Roll", timeout)
+    end)
+    if ok then return remote end
+    return nil
+end
+
+--// Neu server tra ve ten style thi dung luon, khong phai doi UI
+local function styleFromResult(...)
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        if type(v) == "string" and v ~= "" then
+            return v
+        end
+        if type(v) == "table" then
+            for _, key in ipairs({ "Style", "style", "Name", "name", "Result", "result" }) do
+                if type(v[key]) == "string" and v[key] ~= "" then
+                    return v[key]
+                end
+            end
+        end
+    end
+    return nil
+end
+
+--// Cho UI doi style, kiem tra MOI KHUNG HINH (khong sleep co dinh)
+local function waitStyleChange(prev, timeout)
+    local t0 = os.clock()
+    local s = getCurrentStyle()
+    while s == prev and autoSpin and (os.clock() - t0) < timeout do
+        RunService.Heartbeat:Wait()
+        s = getCurrentStyle()
+    end
+    return s
+end
+
+--// REJOIN
+local function rejoin()
+    autoSpin = false
+    task.wait(0.2)
+    local ok, err = pcall(function()
+        TeleportService:Teleport(game.PlaceId)
+    end)
+    if not ok then
+        status("Falha ao reconectar: " .. tostring(err))
+        notify("Diamond Store", "Nao foi possivel reconectar ao jogo.", 5)
+    end
+end
+
+--// ====== VONG ROLL NHANH ======
+-- tra ve: "found", style | "limit", so_luot | "nospins", so_luot | "stopped" | "error"
+local function runRolls()
+    local Roll = getRollRemote(10)
+    if not Roll then
+        status("Falha: StyleService/Roll nao encontrado")
+        notify("Diamond Store | Erro", "StyleService/Roll nao encontrado no jogo.", 5)
+        return "error"
+    end
+
+    local maxRolls = rollbackLimit
+    local done, fails = 0, 0
+    status("Tentando obter " .. targetStyle .. " (max. " .. maxRolls .. " giros)")
+    if not getCurrentStyle() then
+        notify("Diamond Store | Aviso", "Interface de estilos nao detectada; a leitura do resultado pode falhar.", 6)
+        status("Aviso: PlayerGui.Interface.Lobby.Styles.TopPanel.DisplayName nao encontrado")
+    end
+
+    while autoSpin and done < maxRolls do
+        local before = getCurrentStyle()
+        if sameStyle(before, targetStyle) then
+            return "already", before -- nao notificar: estilo ja estava equipado antes do giro
+        end
+
+        local ok, r1, r2 = pcall(function()
+            return Roll:InvokeServer(spinType == "Lucky")
+        end)
+
+        if ok and r1 ~= false then
+            done = done + 1
+            fails = 0
+            status("Giro " .. done .. "/" .. maxRolls .. " realizado")
+
+            local hint = styleFromResult(r1, r2)
+            if hint and sameStyle(hint, targetStyle) then
+                return "found", hint
+            end
+
+            local after
+            if hint and sameStyle(hint, before) then
+                after = before -- ra lai style cu, khong can doi UI
+            else
+                after = waitStyleChange(before, UI_TIMEOUT)
+            end
+
+            if sameStyle(after, targetStyle) then
+                return "found", after
+            end
+            -- chua trung: roll tiep NGAY, khong sleep
+        else
+            -- roll that bai (het luot / bi gioi han): thu lai nhanh vai lan roi coi nhu het luot
+            fails = fails + 1
+            if fails >= 3 then
+                status("3 tentativas de girar falharam; verifique spins ou limites do jogo")
+                return "nospins", done
+            end
+            task.wait(0.15)
+        end
+    end
+
+    if not autoSpin then
+        return "stopped"
+    end
+    return "limit", done
+end
+
+--// TARGET ROLL
+local function startTargetRoll()
+    if rollRunning then return end
+
+    if targetStyle == "" then
+        autoSpin = false
+        notify("Target Style", "Informe um estilo alvo antes de iniciar.", 4)
+        return
+    end
+
+    userStopped = false
+    rollRunning = true
+    rollGeneration = rollGeneration + 1
+    local thisGeneration = rollGeneration
+
+    task.spawn(function()
+        local okRun, rollStatus, info = pcall(runRolls)
+        rollRunning = false
+        if thisGeneration ~= rollGeneration or userStopped or not autoSpin then return end
+
+        if not okRun then
+            autoSpin = false
+            status("Erro ao girar: " .. tostring(rollStatus))
+            notify("Diamond Store | Erro", "Falha no giro. Veja o console.", 5)
+            return
+        end
+
+        if rollStatus == "found" then
+            autoSpin = false
+            notify("Diamond Store | Alvo obtido!", tostring(info), 5)
+            sendTargetToDiscord(info)
+            return
+        end
+
+        if rollStatus == "already" then
+            autoSpin = false
+            notify("Diamond Store", "O estilo alvo ja estava equipado. Nenhum webhook enviado.", 5)
+            return
+        end
+
+        if rollStatus == "limit" or rollStatus == "nospins" then
+            if (info or 0) == 0 then
+                -- chua roll duoc lan nao: khong rollback de tranh rejoin vo han
+                autoSpin = false
+                notify("Roll Error", "Nenhum giro realizado. Spins insuficientes?", 4)
+                return
+            end
+
+            if not autoSpin then return end -- da bam Stop: khong rollback/rejoin
+
+            notify("Target Not Found",
+                "Fez " .. tostring(info) .. " giros. Tentando rollback...", 3)
+
+            local success = dataRollback()
+            if not success then
+                autoSpin = false
+                notify("Data Rollback Failed", "Rollback remote failed.", 3)
+                return
+            end
+
+            if not autoSpin then return end -- bam Stop luc dang rollback: khong rejoin
+
+            notify("Rejoining", "Comando chamado. Reconectando...", 3)
+            rejoin()
+            return
+        end
+        -- "stopped" / "error": khong lam gi them
+    end)
+end
+
+--// STOP + RESET: dung ngay va xoa moi cai dat da luu
+local function stopAndReset()
+    userStopped = true
+    autoSpin = false -- espera apenas o giro ja em andamento finalizar
+    rollGeneration = rollGeneration + 1
+
+    targetStyle = ""
+    spinType = "Normal"
+    rollbackLimit = DEFAULT_LIMIT
+    state.target = ""
+    state.spinType = "Normal"
+    state.limit = DEFAULT_LIMIT
+    -- Preserva a URL do webhook e a preferencia de notificacoes no Stop/Reset.
+
+    -- xoa file luu rieng (de lan mo sau khong tu quay)
+    pcall(function()
+        if type(isfile) == "function" and type(delfile) == "function" and isfile(STATE_FILE) then
+            delfile(STATE_FILE)
+        elseif type(writefile) == "function" then
+            writefile(STATE_FILE, "{}")
+        end
+    end)
+
+    -- Regrava a integracao Discord para nao perder a URL.
+    saveState()
+    status("Parado e redefinido; webhook mantido")
+    notify("Diamond Store", "Giros interrompidos e alvo redefinido.", 3)
+end
+
+--// ====== GUI ======
+local MainTab = Window:AddTab({
+    Name = "Auto Roll",
+    Icon = "crosshairs",
+    Type = "Double"
+})
+
+local RollSection = MainTab:AddSection({
+    Name = "DIAMOND STORE | AUTO STYLE",
+    Position = "Center"
+})
+
+--// TARGET STYLE
+local StyleInput = RollSection:AddInput({
+    Name = "Estilo desejado",
+    Placeholder = "Ex.: Mamori, Sanju",
+    Default = targetStyle,
+    Flag = "targetstyle",
+
+    Callback = function(v)
+        targetStyle = tostring(v or "")
+        state.target = targetStyle
+        saveState()
+        notify("Diamond Store", "Alvo: " .. targetStyle, 2)
+    end
+})
+
+--// SPIN TYPE
+local SpinDropdown = RollSection:AddDropdown({
+    Name = "Tipo de giro",
+    Values = { "Normal", "Lucky" },
+    Default = spinType,
+    Flag = "spintype",
+
+    Callback = function(v)
+        spinType = v
+        state.spinType = v
+        saveState()
+    end
+})
+
+--// SO LAN ROLL TRUOC KHI DATA ROLLBACK
+local limitValues = {}
+for i = 1, 25 do
+    limitValues[i] = tostring(i)
+end
+
+local LimitDropdown = RollSection:AddDropdown({
+    Name = "Giros antes do rollback",
+    Values = limitValues,
+    Default = tostring(rollbackLimit),
+    Flag = "rollbacklimit",
+
+    Callback = function(v)
+        rollbackLimit = tonumber(v) or DEFAULT_LIMIT
+        state.limit = rollbackLimit
+        saveState()
+    end
+})
+
+--// AUTO TARGET ROLL
+local AutoToggle = RollSection:AddToggle({
+    Name = "Girar automaticamente",
+    Default = (AUTO_START and targetStyle ~= ""),
+    Flag = "autotargetroll",
+
+    Callback = function(v)
+        -- bo qua cac lan goi lai khong doi trang thai (vd luc config tu nap)
+        if v == autoSpin then return end
+        -- 3 giay dau: bo qua lenh TAT do config cu nap lai, de khong lam dung auto-start
+        if (not v) and AUTO_START and (os.clock() - bootTime) < 3 then return end
+
+        autoSpin = v
+        if not v then userStopped = true end
+        if v then userStopped = false end
+
+        if v then
+            startTargetRoll()
+        else
+            notify("Diamond Store", "Giros parados.", 2)
+        end
+    end
+})
+
+--// STOP + RESET
+RollSection:AddButton({
+    Name = "Parar e redefinir",
+    Callback = function()
+        stopAndReset()
+        pcall(function()
+            StyleInput:SetValue("")
+            SpinDropdown:SetValue("Normal")
+            LimitDropdown:SetValue(tostring(DEFAULT_LIMIT))
+            AutoToggle:SetValue(false)
+        end)
+    end
+})
+
+--// MANUAL DATA ROLLBACK
+RollSection:AddButton({
+    Name = "Executar rollback",
+
+    Callback = function()
+        local success = dataRollback()
+        notify("Diamond Store | Rollback", success and "Chamada enviada (reversao nao verificada)." or "Falha na chamada.", 4)
+    end
+})
+
+--// ====== ABA DISCORD ======
+local DiscordTab = Window:AddTab({
+    Name = "Discord",
+    Icon = "bell"
+})
+
+local DiscordSection = DiscordTab:AddSection({
+    Name = "AVISOS DE ESTILO OBTIDO",
+    Position = "Center"
+})
+
+DiscordSection:AddInput({
+    Name = "URL do webhook",
+    Placeholder = "https://discord.com/api/webhooks/...",
+    Default = discordWebhook,
+    Flag = "diamonddiscordurl",
+    Callback = function(v)
+        discordWebhook = trim(v)
+        state.webhook = discordWebhook
+        saveState()
+        notify("Diamond Store | Discord", "Webhook salvo localmente.", 2)
+    end
+})
+
+DiscordSection:AddToggle({
+    Name = "Avisar quando obter o alvo",
+    Default = discordEnabled,
+    Flag = "diamonddiscordon",
+    Callback = function(v)
+        discordEnabled = v == true
+        state.webhookEnabled = discordEnabled
+        saveState()
+        notify("Diamond Store | Discord", discordEnabled and "Avisos ativados." or "Avisos desativados.", 2)
+    end
+})
+
+DiscordSection:AddInput({
+    Name = "Raridade do estilo alvo (opcional)",
+    Placeholder = "Ex.: Ultra; vazio = Nao informada",
+    Default = targetRarity,
+    Flag = "diamondrarity",
+    Callback = function(v)
+        targetRarity = trim(v)
+        state.rarity = targetRarity
+        saveState()
+    end
+})
+
+DiscordSection:AddButton({
+    Name = "Testar webhook agora",
+    Icon = "send",
+    Callback = function()
+        -- So envia quando a pessoa clicar. Nao simula um estilo obtido.
+        sendDiscordNotification(nil, true)
+    end
+})
+
+DiscordSection:AddButton({
+    Name = "Ajuda | Discord",
+    Callback = function()
+        notify("Diamond Store | Discord",
+            "Apenas giros que obtiverem o alvo geram aviso. Nao compartilhe sua URL.", 6)
+    end
+})
+
+--// ====== DIAGNOSTICO: mostra problemas sem fazer giros ======
+local DiagnosticsTab = Window:AddTab({ Name = "Diagnostico", Icon = "stethoscope" })
+local DiagnosticsSection = DiagnosticsTab:AddSection({
+    Name = "VERIFICAR SISTEMA", Position = "Center"
+})
+local Report = DiagnosticsSection:AddParagraph({
+    Name = "Situacao atual",
+    Content = "Clique em Verificar integracao para inspecionar componentes do jogo e suporte HTTP."
+})
+DiagnosticsSection:AddButton({
+    Name = "Verificar integracao",
+    Callback = function()
+        task.spawn(function()
+            local guiStyle = getCurrentStyle()
+            local remote = getRollRemote(2)
+            local httpAvailable = getRequestFunction() ~= nil
+            local reportText = "Estilo atual: " .. tostring(guiStyle or "nao encontrado")
+                .. " | Roll remoto: " .. (remote and "OK" or "AUSENTE")
+                .. " | HTTP POST: " .. (httpAvailable and "disponivel" or "indisponivel")
+                .. " | Webhook: " .. (validWebhook(trim(discordWebhook)) and "URL valida" or "sem URL valida")
+                .. " | Ultimo evento: " .. lastStatus
+            Report:SetContent(reportText)
+            print("[Diamond Store] " .. reportText)
+            notify("Diamond Store | Diagnostico", "Resultado na aba Diagnostico e no console.", 5)
+        end)
+    end
+})
+
+--// ABA CONFIGURACOES
+local SettingsTab = Window:AddTab({
+    Name = "Configuracoes",
+    Icon = "gear"
+})
+
+local ConfigSection = SettingsTab:AddSection({
+    Name = "PREFERENCIAS",
+    Position = "Center"
+})
+
+ConfigSection:AddButton({
+    Name = "Salvar configuracao",
+    Callback = function()
+        Window:SaveConfig()
+        notify("Diamond Store", "Configuracao salva!", 2)
+    end
+})
+
+ConfigSection:AddButton({
+    Name = "Carregar configuracao",
+    Callback = function()
+        Window:LoadConfig()
+        notify("Diamond Store", "Configuracao carregada!", 2)
+    end
+})
+
+ConfigSection:AddButton({
+    Name = "Redefinir configuracao",
+    Callback = function()
+        stopAndReset()
+        pcall(function()
+            StyleInput:SetValue("")
+            SpinDropdown:SetValue("Normal")
+            LimitDropdown:SetValue(tostring(DEFAULT_LIMIT))
+            AutoToggle:SetValue(false)
+        end)
+        Window:SaveConfig("Default", true)
+        notify("Diamond Store", "Configuracao de giros redefinida. Discord mantido.", 4)
+    end
+})
+
+--// ====== TU QUAY KHI MO SCRIPT ======
+if AUTO_START then
+    task.spawn(function()
+        task.wait(2) -- cho GUI va config nap xong
+        if rollRunning or userStopped then return end
+        if targetStyle == "" then
+            notify("Auto Start", "Informe o estilo alvo para habilitar o inicio automatico.", 5)
+            return
+        end
+        autoSpin = true
+        startTargetRoll()
+    end)
+end

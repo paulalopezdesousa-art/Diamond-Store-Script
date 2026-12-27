@@ -1,5 +1,6 @@
--- DIAMOND_STORE_ENGINE single-mode-v3
--- DIAMOND STORE | Retomada continua; a leitura do saldo nao bloqueia novos giros.
+-- DIAMOND_STORE_ENGINE single-mode-v4
+-- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
+-- DIAMOND STORE | Recuperacao automatica sem reiniciar lotes com saldo pendente.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
 -- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
 -- Testes locais usam uma simulacao do Roblox; nao comprovam reversao de giros.
@@ -16,7 +17,10 @@ local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 
-local STATE_FILE = "DiamondStore_AutoStyle_state.json"
+local LEGACY_STATE_FILE = "DiamondStore_AutoStyle_state.json"
+local STATE_FILE = "DiamondStore_AutoStyle_state_" .. tostring(LocalPlayer.UserId) .. "_" .. tostring(game.PlaceId) .. ".json"
+local BALANCE_WAIT = 12
+local BALANCE_STABLE_TIME = 1
 local DEFAULT_LIMIT = 10
 local RESULT_TIMEOUT = 10
 local SELF_URL = "https://raw.githubusercontent.com/paulalopezdesousa-art/Diamond-Store-Script/main/Diamond_Store_AUTOMATICO_CONFIRMADO.lua"
@@ -34,7 +38,7 @@ if type(Environment.getgenv) == "function" then
 end
 local logFile = "DiamondStore_diagnostico_" .. tostring(LocalPlayer.UserId) .. ".txt"
 local diagnostics = {}
-local controller = { alive = true, connections = {}, dropdowns = {} }
+local controller = { version = "single-mode-v4", alive = true, connections = {}, dropdowns = {} }
 
 local function record(message)
     local line = os.date("!%Y-%m-%d %H:%M:%S") .. " UTC | "
@@ -88,6 +92,9 @@ state.resumeMode = ""
 state.autoStart = true
 state.resumeFlow = nil
 state.paused = false
+state.pendingBatch = nil
+state.userId = LocalPlayer.UserId
+state.placeId = game.PlaceId
 
 local function loadMode(destination, source)
     if type(source) ~= "table" then return end
@@ -114,45 +121,59 @@ local function loadMode(destination, source)
     if type(source.rarity) == "string" then destination.rarity = trim(source.rarity) end
 end
 
+local function loadFlow(source)
+    if type(source) ~= "table" or (source.mode ~= "style" and source.mode ~= "ability") then return nil end
+    if source.userId and source.userId ~= LocalPlayer.UserId then return nil end
+    if source.placeId and source.placeId ~= game.PlaceId then return nil end
+    if source.reason ~= "rollback" and source.reason ~= "verify" and source.reason ~= "refund_failed" then return nil end
+    local flow = {
+        mode = source.mode, reason = source.reason,
+        userId = LocalPlayer.UserId, placeId = game.PlaceId,
+        beforeName = type(source.beforeName) == "string" and source.beforeName or "",
+        slot = type(source.slot) == "string" and source.slot or nil,
+        batchDone = math.clamp(math.floor(tonumber(source.batchDone) or 0), 0, 100),
+        pending = source.pending == true,
+        recoveries = math.clamp(math.floor(tonumber(source.recoveries) or 0), 0, 3),
+    }
+    if type(source.config) == "table" then
+        flow.config = defaults()
+        loadMode(flow.config, source.config)
+    end
+    for _, key in ipairs({ "baseline", "after" }) do
+        local resource = source[key]
+        if type(resource) == "table" and (resource.kind == "lucky" or resource.kind == "normal" or resource.kind == "yen")
+            and type(resource.amount) == "number" and resource.amount >= 0 and resource.amount < 1e12 then
+            flow[key] = { kind = resource.kind, amount = resource.amount }
+            if type(resource.yen) == "number" and resource.yen >= 0 and resource.yen < 1e12 then flow[key].yen = resource.yen end
+        end
+    end
+    return flow
+end
+
 pcall(function()
-    if type(isfile) ~= "function" or type(readfile) ~= "function" or not isfile(STATE_FILE) then return end
-    local data = HttpService:JSONDecode(readfile(STATE_FILE))
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return end
+    local path = isfile(STATE_FILE) and STATE_FILE or (isfile(LEGACY_STATE_FILE) and LEGACY_STATE_FILE or nil)
+    if not path then return end
+    local data = HttpService:JSONDecode(readfile(path))
     if type(data) ~= "table" then return end
     loadMode(state, data)
     loadMode(state.ability, data.ability)
     if type(data.webhook) == "string" then state.webhook = trim(data.webhook) end
     if type(data.webhookEnabled) == "boolean" then state.webhookEnabled = data.webhookEnabled end
-    state.paused = data.paused == true
-    if type(data.resumeFlow) == "table" and (data.resumeFlow.mode == "style" or data.resumeFlow.mode == "ability") then
-        local flow = data.resumeFlow
-        if flow.reason == "rollback" or flow.reason == "verify" or flow.reason == "refund_failed" then
-            state.resumeFlow = {
-                mode = flow.mode, reason = flow.reason,
-                beforeName = type(flow.beforeName) == "string" and flow.beforeName or "",
-                slot = type(flow.slot) == "string" and flow.slot or nil,
-                batchDone = math.clamp(math.floor(tonumber(flow.batchDone) or 0), 0, 100),
-                pending = flow.pending == true,
-                recoveries = math.clamp(math.floor(tonumber(flow.recoveries) or 0), 0, 3),
-            }
-            if type(flow.config) == "table" then
-                state.resumeFlow.config = defaults()
-                loadMode(state.resumeFlow.config, flow.config)
-            end
-            for _, key in ipairs({ "baseline", "after" }) do
-                local resource = flow[key]
-                if type(resource) == "table" and (resource.kind == "lucky" or resource.kind == "normal" or resource.kind == "yen")
-                    and type(resource.amount) == "number" and resource.amount >= 0 and resource.amount < 1e12 then
-                    state.resumeFlow[key] = { kind = resource.kind, amount = resource.amount }
-                    if type(resource.yen) == "number" and resource.yen >= 0 and resource.yen < 1e12 then
-                        state.resumeFlow[key].yen = resource.yen
-                    end
-                end
-            end
+    local sameAccount = (not data.userId or data.userId == LocalPlayer.UserId)
+        and (not data.placeId or data.placeId == game.PlaceId)
+    if sameAccount then
+        state.paused = data.paused == true
+        state.resumeFlow = loadFlow(data.resumeFlow)
+        state.pendingBatch = loadFlow(data.pendingBatch)
+        if not state.pendingBatch and state.resumeFlow and (state.resumeFlow.batchDone > 0 or state.resumeFlow.pending
+            or state.resumeFlow.reason == "rollback" or state.resumeFlow.reason == "refund_failed") then
+            state.pendingBatch = loadFlow(state.resumeFlow)
         end
     end
-    if type(data.autoStart) == "boolean" then state.autoStart = data.autoStart end
+    if type(data.autoStart) == "boolean" then state.autoStart = sameAccount and data.autoStart end
     if data.lastMode == "style" or data.lastMode == "ability" then state.lastMode = data.lastMode end
-    if data.resumeMode == "style" or data.resumeMode == "ability" then state.resumeMode = data.resumeMode end
+    if sameAccount and (data.resumeMode == "style" or data.resumeMode == "ability") then state.resumeMode = data.resumeMode end
 end)
 
 -- Migra a pausa antiga causada exclusivamente pela verificacao de devolucao.
@@ -162,8 +183,9 @@ if state.resumeFlow and state.resumeFlow.reason == "refund_failed" then
     state.paused = false
 end
 
-if state.resumeFlow and state.resumeFlow.config and not state.paused then
-    loadMode(state.resumeFlow.mode == "ability" and state.ability or state, state.resumeFlow.config)
+local savedBatch = state.pendingBatch or state.resumeFlow
+if savedBatch and savedBatch.config and not state.paused then
+    loadMode(savedBatch.mode == "ability" and state.ability or state, savedBatch.config)
 end
 
 local function saveState()
@@ -174,6 +196,10 @@ end
 
 local previous = sharedEnvironment.DiamondStoreController
 if type(previous) == "table" then
+    if previous.alive and previous.version == controller.version and type(previous.IsBusy) == "function" and previous:IsBusy() then
+        print("[Diamond Store] Esta versao ja esta ativa; mantendo a rodada e o painel existentes.")
+        return
+    end
     if type(previous.Stop) == "function" then pcall(previous.Stop, previous) end
     if type(previous.IsBusy) == "function" and previous:IsBusy() then
         warn("[Diamond Store] A copia anterior ainda aguarda uma resposta. Aguarde a parada e reexecute este arquivo.")
@@ -369,21 +395,67 @@ local function resourceRestored(before, after)
         and (not before.yen or (after.yen and after.yen >= before.yen))
 end
 
+-- O saldo original fica fixo ate a devolucao completa ou a entrega de um alvo.
 local function checkpoint(run, reason)
-    state.resumeMode = run.mode.key
-    state.resumeFlow = {
+    local oldFlow, oldBatch, oldResume = state.resumeFlow, state.pendingBatch, state.resumeMode
+    local baseline = oldBatch and oldBatch.mode == run.mode.key and oldBatch.baseline or run.baseline
+    local flow = {
         mode = run.mode.key, reason = reason, beforeName = run.beforeName or "", slot = run.slot,
+        userId = LocalPlayer.UserId, placeId = game.PlaceId,
         batchDone = run.done, pending = run.unconfirmed == true, recoveries = run.recoveries or 0,
-        baseline = run.baseline,
-        after = readResource(run.mode, run.spinType, run.baseline and run.baseline.kind),
+        baseline = baseline,
+        after = readResource(run.mode, run.spinType, baseline and baseline.kind),
         config = { targets = run.targets, spinType = run.spinType, limit = run.limit, rarity = run.rarity },
     }
-    return saveState()
+    if oldBatch and oldBatch.mode ~= run.mode.key then return false end
+    state.resumeMode, state.resumeFlow = run.mode.key, flow
+    if run.done > 0 or run.unconfirmed or reason == "rollback" then
+        state.pendingBatch = loadFlow(flow)
+    else state.pendingBatch = nil end
+    if saveState() then return true end
+    state.resumeFlow, state.pendingBatch, state.resumeMode = oldFlow, oldBatch, oldResume
+    return false
+end
+
+local function completeBalance(value)
+    return value ~= nil and (value.kind ~= "normal" or value.yen ~= nil)
+end
+
+local function sameBalance(a, b)
+    return a and b and a.kind == b.kind and a.amount == b.amount and a.yen == b.yen
+end
+
+local function availableBalance(value)
+    return completeBalance(value) and (value.amount > 0 or (value.kind == "normal" and value.yen > 0))
+end
+
+local function balanceText(value)
+    if not value then return "indisponivel" end
+    return value.kind .. "=" .. tostring(value.amount) .. (value.yen and (", yen=" .. tostring(value.yen)) or "")
+end
+
+local function waitBalance(run, expected)
+    local deadline, candidate, since = os.clock() + BALANCE_WAIT, nil, nil
+    repeat
+        if run.cancelled or not controller.alive then return "stopped" end
+        local actual = readResource(run.mode, run.spinType, expected and expected.kind)
+        local eligible = expected and completeBalance(actual) and resourceRestored(expected, actual)
+            or (not expected and availableBalance(actual))
+        if eligible then
+            if not sameBalance(candidate, actual) then candidate, since = actual, os.clock() end
+            local stableFor = expected and (2 * BALANCE_STABLE_TIME) or BALANCE_STABLE_TIME
+            if os.clock() - since >= stableFor then return "ready", actual end
+        else candidate, since = nil, nil end
+        RunService.Heartbeat:Wait()
+    until os.clock() >= deadline
+    record(run.mode.plural .. ": saldo aguardado " .. balanceText(expected) .. "; leitura "
+        .. balanceText(readResource(run.mode, run.spinType, expected and expected.kind)) .. ". Nenhum novo lote enviado.")
+    return "waiting"
 end
 
 -- Le apenas o catalogo de probabilidades, nunca slots, anuncios ou modulos.
 -- Funciona com Groups/Secret_Dropdown e com Normal/Secret e Lucky/Secret.
-local function getCatalog(mode)
+local function getCatalog(mode, spinType)
     local catalog = {}
     local panel = panelFor(mode)
     local rarities = panel and panel:FindFirstChild("RaritiesPanel")
@@ -417,7 +489,7 @@ local function getCatalog(mode)
             end
             if usableName(name) and norm(internal) ~= "template" then
                 local fallback = container and container.Parent
-                local active = profile == nil or profile == mode.settings.spinType
+                local active = profile == nil or profile == (spinType or mode.settings.spinType)
                 local entry = catalog[norm(internal)] or { name = name, id = internal, rarity = tier or (fallback and fallback.Name or ""), selectable = false }
                 entry.selectable = entry.selectable or (tier ~= nil and active)
                 if active then entry.name = name; entry.rarity = tier or entry.rarity end
@@ -677,16 +749,6 @@ local function invokeRoll(run, remote)
     return reply
 end
 
--- Apenas registra o saldo. Contador atrasado ou ausente nunca impede a retomada.
-local function observeRefund(run)
-    local actual = readResource(run.mode, run.spinType, run.baseline and run.baseline.kind)
-    if resourceRestored(run.baseline, actual) then
-        record(run.mode.plural .. ": saldo restaurado observado; retomando o lote.")
-    else
-        record(run.mode.plural .. ": devolucao nao confirmada pelo contador; retomando os pedidos automaticamente.")
-    end
-end
-
 local function runRolls(run)
     if run.cancelled then return "stopped" end
     local initialStatus, initialName = stableEquipped(run, nil, nil, true)
@@ -701,22 +763,38 @@ local function runRolls(run)
         end
         return "already", initialName
     end
+    if state.pendingBatch and not run.baseline then
+        return "refund_wait", "Referencia do lote pendente ausente; mantendo a recuperacao sem novos giros."
+    end
     if run.flow and (run.flow.reason == "rollback" or run.flow.reason == "refund_failed") then
-        observeRefund(run)
-        run.done, run.recoveries = 0, 0
-        run.baseline = readResource(run.mode, run.spinType)
+        if not run.baseline then
+            record(run.mode.plural .. ": referencia de saldo ausente no lote pendente; nenhum novo giro sera enviado.")
+            return "refund_wait", "Referencia do lote anterior indisponivel; recuperacao em andamento sem novos giros."
+        end
+        notify("Diamond Store", "Conferindo a devolucao do lote anterior. A retomada sera automatica quando o saldo original voltar.", 8)
+        local status, balance = waitBalance(run, run.baseline)
+        if status == "stopped" then return "stopped" end
+        if status ~= "ready" then return "refund_wait", "A devolucao completa ainda nao foi confirmada. Continuando a recuperacao automaticamente." end
+        local oldBatch, oldFlow = state.pendingBatch, state.resumeFlow
+        state.pendingBatch, state.resumeFlow = nil, nil
+        if not saveState() then
+            state.pendingBatch, state.resumeFlow = oldBatch, oldFlow
+            run.hardStop = true
+            return "error", "Nao consegui salvar a confirmacao do saldo; nenhum novo lote enviado."
+        end
+        run.done, run.recoveries, run.flow, run.baseline = 0, 0, nil, balance
+        record(run.mode.plural .. ": devolucao completa observada. Saldo " .. balanceText(balance) .. "; novo lote liberado.")
     end
-    run.baseline = run.baseline or readResource(run.mode, run.spinType)
+    if not state.pendingBatch then run.baseline = nil end
     if not run.baseline then
-        local deadline = os.clock() + 3
-        repeat
-            if run.cancelled then return "stopped" end
-            RunService.Heartbeat:Wait()
-            run.baseline = readResource(run.mode, run.spinType)
-        until run.baseline or os.clock() >= deadline
+        local status, balance = waitBalance(run)
+        if status == "stopped" then return "stopped" end
+        if status ~= "ready" then return "balance_wait", "Saldo ainda indisponivel; atualizando a leitura automaticamente sem gastar." end
+        run.baseline = balance
     end
-    if not run.baseline then
-        record(run.mode.plural .. ": saldo indisponivel; a retomada continuara pelos resultados e respostas do servidor.")
+    if run.targetsValid == false then
+        run.hardStop = true
+        return "error", "Saldo recuperado, mas um alvo antigo saiu do catalogo. Selecione um alvo disponivel."
     end
     local roll = getRemote(run.mode.service, "Roll", 8)
     if not roll then return "error", run.mode.service .. "/Roll nao encontrado." end
@@ -747,10 +825,17 @@ local function runRolls(run)
                 return "uncertain", "O resultado mudou fora do giro esperado. Parei sem anunciar sucesso; confira o slot."
             end
             run.requestResource = readResource(run.mode, run.spinType, run.baseline and run.baseline.kind)
+            if not availableBalance(run.requestResource) then
+                return run.done > 0 and "rejected" or "balance_wait", "Saldo ainda insuficiente ou ilegivel; nenhum novo pedido enviado."
+            end
             run.requestAt = os.clock()
             run.unconfirmed = true
             run.done = run.done + 1
-            checkpoint(run, "verify")
+            if not checkpoint(run, "verify") then
+                run.done = run.done - 1
+                run.unconfirmed, run.hardStop = false, true
+                return "error", "Nao consegui registrar o saldo antes do giro. Nenhum pedido foi enviado."
+            end
             local callStatus
             reply, callStatus = invokeRoll(run, roll)
             if run.cancelled then return "stopped" end
@@ -768,7 +853,10 @@ local function runRolls(run)
             end
             run.done = run.done - 1
             run.unconfirmed = false
-            checkpoint(run, "verify")
+            if not checkpoint(run, "verify") then
+                run.hardStop = true
+                return "error", "Nao consegui registrar a recusa do giro; pedidos interrompidos."
+            end
             if not delays[attempt] then break end
             local untilTime = os.clock() + delays[attempt]
             repeat
@@ -807,7 +895,10 @@ local function runRolls(run)
             run.beforeName = name
             run.unconfirmed = false
             run.recoveries = 0
-            checkpoint(run, "verify")
+            if not checkpoint(run, "verify") then
+                run.hardStop = true
+                return "error", "Falha ao salvar o resultado do giro; nenhum novo pedido enviado."
+            end
         end
     end
     return "limit", run.done
@@ -968,7 +1059,7 @@ local function queueResume()
         return false
     end
     local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. SELF_URL .. '"); '
-        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v3",1,true),'
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v4",1,true),'
         .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
         .. 'local f,e=loadstring(s); assert(f,e); f() end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
     local ok, response = pcall(queue, loader)
@@ -987,7 +1078,7 @@ end
 
 local function beginRejoin(run, reason)
     if run.cancelled or not controller.alive then return false end
-    if reason == "verify" then
+    if reason == "verify" or run.waitingRefund then
         run.recoveries = math.min((run.recoveries or 0) + 1, 3)
     end
     if not checkpoint(run, reason) then
@@ -1025,7 +1116,9 @@ local function beginRejoin(run, reason)
         local ok, err = pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
         if not ok then failed(err) end
     end
-    task.delay(reason == "verify" and math.min(15, 2 ^ (run.recoveries or 1)) or 0.2, attemptTeleport)
+    local rejoinDelay = run.waitingRefund and math.min(30, 5 * 2 ^ (run.recoveries or 1))
+        or (reason == "verify" and math.min(15, 2 ^ (run.recoveries or 1)) or 0.2)
+    task.delay(rejoinDelay, attemptTeleport)
     return true
 end
 
@@ -1041,8 +1134,14 @@ local function startMode(mode, automatic)
         return
     end
     pendingResumeCancelled = false
-    local settings = mode.settings
-    if mode.limitValid == false then
+    local guarded = state.pendingBatch
+    if guarded and guarded.mode ~= mode.key then
+        notify("Diamond Store", "Existe um lote pendente em " .. (guarded.mode == "style" and "Estilos" or "Habilidades")
+            .. ". Retome essa aba para concluir a recuperacao antes de iniciar outra.", 8)
+        return
+    end
+    local settings = guarded and guarded.config or mode.settings
+    if mode.limitValid == false and not guarded then
         notify("Diamond Store", "A quantidade digitada e invalida. Digite um inteiro de 1 a 100 antes de iniciar.", 6)
         return
     end
@@ -1051,13 +1150,16 @@ local function startMode(mode, automatic)
         notify("Diamond Store | " .. mode.plural, "Informe o alvo antes de iniciar.")
         return
     end
-    local catalog = getCatalog(mode)
-    local targetSet, selected = {}, {}
+    local catalog = getCatalog(mode, settings.spinType)
+    local targetSet, selected, targetsValid = {}, {}, true
     for i = 1, 4 do
         local name = trim(settings.targets[i])
         if name ~= "" then
             local entry = catalog[norm(name)]
-            if not entry or not entry.selectable then
+            if (not entry or not entry.selectable) and guarded then
+                targetsValid = false
+                entry = entry or { id = name, name = name }
+            elseif not entry or not entry.selectable then
                 notify("Diamond Store | " .. mode.plural,
                     "O alvo salvo '" .. name .. "' nao foi encontrado em Secret, Ultra ou Evo. Abra a tela do jogo e selecione novamente.", 7)
                 return
@@ -1072,8 +1174,8 @@ local function startMode(mode, automatic)
     local run = {
         mode = mode, targets = selected, targetSet = targetSet, target = table.concat(selected, " ou "),
         spinType = settings.spinType, limit = settings.limit, done = 0,
-        flow = automatic and state.resumeFlow and state.resumeFlow.mode == mode.key and state.resumeFlow or nil,
-        rarity = settings.rarity,
+        flow = guarded or (automatic and state.resumeFlow and state.resumeFlow.mode == mode.key and state.resumeFlow or nil),
+        rarity = settings.rarity, targetsValid = targetsValid,
         catalog = catalog, cancelled = false,
     }
     if run.flow then
@@ -1112,7 +1214,7 @@ local function startMode(mode, automatic)
             record(mode.plural .. ": resultado " .. tostring(status) .. ", pedidos do lote " .. run.done .. ". " .. tostring(info or ""))
 
             if status == "found" then
-                state.resumeMode, state.resumeFlow = "", nil
+                state.resumeMode, state.resumeFlow, state.pendingBatch = "", nil, nil
                 state.paused = true
                 saveState()
                 local entry = run.catalog[norm(info)]
@@ -1120,7 +1222,7 @@ local function startMode(mode, automatic)
                 notify("Diamond Store | Alvo obtido!", tostring(name), 6)
                 sendTargetToDiscord(run, name)
             elseif status == "already" then
-                state.resumeMode, state.resumeFlow = "", nil
+                state.resumeMode, state.resumeFlow, state.pendingBatch = "", nil, nil
                 state.paused = true
                 saveState()
                 notify("Diamond Store", "O alvo ja estava equipado. Nenhum giro ou webhook enviado.", 5)
@@ -1128,7 +1230,7 @@ local function startMode(mode, automatic)
                 if not checkpoint(run, "rollback") then
                     pauseRun("Nao consegui salvar a retomada. Nenhuma reconexao foi iniciada.")
                 else
-                    notify("Diamond Store | " .. mode.plural, "Lote sem alvo. Tentando rollback e reconexao; os pedidos serao retomados automaticamente.", 6)
+                    notify("Diamond Store | " .. mode.plural, "Lote sem alvo. Tentando rollback e reconexao; outro lote so sera liberado apos a devolucao completa.", 6)
                     local success, response = dataRollback(run)
                     if not run.cancelled then
                         if success and response ~= false then beginRejoin(run, "rollback")
@@ -1138,7 +1240,14 @@ local function startMode(mode, automatic)
                         end
                     end
                 end
-            elseif status == "refund_failed" or status == "resync" then
+            elseif status == "refund_wait" then
+                run.waitingRefund = true
+                if run.baseline then
+                    local success, response = dataRollback(run)
+                    record("Nova tentativa de recuperacao: " .. ((success and response ~= false) and "chamada concluida; saldo pendente" or "chamada indisponivel; saldo pendente"))
+                end
+                if not run.cancelled then beginRejoin(run, "rollback") end
+            elseif status == "balance_wait" or status == "refund_failed" or status == "resync" then
                 beginRejoin(run, "verify")
             elseif (status == "uncertain" or status == "error") and not run.hardStop then
                 beginRejoin(run, "verify")
@@ -1354,6 +1463,10 @@ local function buildModeTab(mode)
                 notify("Diamond Store", "Aguarde a operacao atual terminar.")
                 return
             end
+            if state.pendingBatch and state.pendingBatch.mode ~= mode.key then
+                notify("Diamond Store", "Existe uma recuperacao pendente na outra aba. Conclua essa recuperacao antes de executar outro rollback.")
+                return
+            end
             local manual = { mode = mode, catalog = getCatalog(mode), targetSet = {}, cancelled = false }
             for i = 1, 4 do
                 local name = trim(mode.settings.targets[i])
@@ -1367,6 +1480,24 @@ local function buildModeTab(mode)
             activeRun = manual
             task.spawn(function()
                 local ok, err = pcall(function()
+                    if state.pendingBatch then
+                        local flow = state.pendingBatch
+                        manual.done, manual.baseline, manual.slot = flow.batchDone, flow.baseline, flow.slot
+                        manual.beforeName, manual.unconfirmed, manual.recoveries = flow.beforeName, flow.pending, flow.recoveries
+                        local config = flow.config or mode.settings
+                        manual.targets, manual.spinType, manual.limit, manual.rarity = config.targets, config.spinType, config.limit, config.rarity
+                        for _, name in ipairs(config.targets) do
+                            if name ~= "" then
+                                manual.targetSet[norm(name)] = true
+                                local entry = manual.catalog[norm(name)]
+                                if entry then manual.targetSet[norm(entry.id)] = true end
+                            end
+                        end
+                        if not checkpoint(manual, "rollback") then
+                            notify("Diamond Store", "Nao consegui salvar a recuperacao pendente; nenhum rollback enviado.")
+                            return
+                        end
+                    end
                     local success, response = dataRollback(manual)
                     if not manual.cancelled then
                         record("Rollback manual: " .. ((success and response ~= false) and "chamada concluida; devolucao nao verificada" or "chamada falhou, foi recusada ou foi bloqueada para preservar um alvo"))
@@ -1471,7 +1602,7 @@ configSection:AddButton({
             "Giros sequenciais, sem esperar a animacao quando o resultado e confirmado. "
             .. "Para em qualquer um dos ate 4 alvos Secret, Ultra ou Evo selecionados; campos vazios sao ignorados. "
             .. "Nao troque o slot durante os giros. Rollback nao garante devolucao. "
-            .. "A retomada usa queue_on_teleport do executor ou AutoExec. A leitura do saldo e apenas informativa; a retomada nao depende dela.", 12)
+            .. "A retomada usa queue_on_teleport do executor ou AutoExec. Durante a recuperacao, novos lotes aguardam o saldo original. A conferencia e as reconexoes continuam automaticamente.", 12)
     end,
 })
 
@@ -1484,7 +1615,8 @@ for _, key in ipairs({ "style", "ability" }) do
     end
 end
 if state.autoStart and not state.paused then
-    controller.autoMode = modes[resume] and resume or (hadSavedSelection[state.lastMode] and state.lastMode or nil)
+    controller.autoMode = state.pendingBatch and state.pendingBatch.mode
+        or (modes[resume] and resume or (hadSavedSelection[state.lastMode] and state.lastMode or nil))
 end
 saveState()
 

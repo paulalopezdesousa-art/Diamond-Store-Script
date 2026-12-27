@@ -1,6 +1,6 @@
--- DIAMOND_STORE_ENGINE single-mode-v4
--- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
--- DIAMOND STORE | Recuperacao automatica sem reiniciar lotes com saldo pendente.
+-- DIAMOND_STORE_ENGINE single-mode-v5
+-- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
+-- DIAMOND STORE | Fluxo direto nos resultados claros; confirmacao de alvo e saldo preservada.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
 -- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
 -- Testes locais usam uma simulacao do Roblox; nao comprovam reversao de giros.
@@ -38,7 +38,15 @@ if type(Environment.getgenv) == "function" then
 end
 local logFile = "DiamondStore_diagnostico_" .. tostring(LocalPlayer.UserId) .. ".txt"
 local diagnostics = {}
-local controller = { version = "single-mode-v4", alive = true, connections = {}, dropdowns = {} }
+local controller = { version = "single-mode-v5", alive = true, connections = {}, dropdowns = {} }
+
+local logDirty, logScheduled = false, false
+local function flushDiagnostics()
+    if logDirty and type(writefile) == "function" then
+        local ok = pcall(function() writefile(logFile, table.concat(diagnostics, "\n")) end)
+        if ok then logDirty = false end
+    end
+end
 
 local function record(message)
     local line = os.date("!%Y-%m-%d %H:%M:%S") .. " UTC | "
@@ -46,8 +54,13 @@ local function record(message)
     table.insert(diagnostics, line)
     while #diagnostics > 100 do table.remove(diagnostics, 1) end
     print("[Diamond Store] " .. line)
-    if type(writefile) == "function" then
-        pcall(function() writefile(logFile, table.concat(diagnostics, "\n")) end)
+    logDirty = true
+    if not logScheduled then
+        logScheduled = true
+        task.delay(1, function()
+            logScheduled = false
+            flushDiagnostics()
+        end)
     end
 end
 
@@ -216,6 +229,10 @@ function controller:Stop()
     if activeRun then activeRun.cancelled = true end
     if self.rejoinRun then self.rejoinRun.cancelled = true end
     self.rejoining = false
+    for _, mode in pairs(self.modes or {}) do
+        if mode.setAutoState then mode.setAutoState(false) end
+    end
+    flushDiagnostics()
     state.paused = true
     state.resumeMode = ""
     state.resumeFlow = nil
@@ -297,6 +314,7 @@ local modes = {
     style = { key = "style", label = "Estilo", plural = "Estilos", panel = "Styles", service = "StyleService", settings = state },
     ability = { key = "ability", label = "Habilidade", plural = "Habilidades", panel = "Abilities", service = "AbilityService", settings = state.ability },
 }
+controller.modes = modes
 
 -- Versoes da mesma ModernV2 usam AddTextInput nas secoes e AddInput nas labels.
 local function addInput(section, options)
@@ -396,7 +414,7 @@ local function resourceRestored(before, after)
 end
 
 -- O saldo original fica fixo ate a devolucao completa ou a entrega de um alvo.
-local function checkpoint(run, reason)
+local function checkpoint(run, reason, persist)
     local oldFlow, oldBatch, oldResume = state.resumeFlow, state.pendingBatch, state.resumeMode
     local baseline = oldBatch and oldBatch.mode == run.mode.key and oldBatch.baseline or run.baseline
     local flow = {
@@ -412,7 +430,7 @@ local function checkpoint(run, reason)
     if run.done > 0 or run.unconfirmed or reason == "rollback" then
         state.pendingBatch = loadFlow(flow)
     else state.pendingBatch = nil end
-    if saveState() then return true end
+    if persist == false or saveState() then return true end
     state.resumeFlow, state.pendingBatch, state.resumeMode = oldFlow, oldBatch, oldResume
     return false
 end
@@ -709,6 +727,14 @@ local function stableEquipped(run, before, hint, initial)
                 canConfirm = false -- fontes em conflito: para de pedir giros, sem anunciar um premio
             end
             if canConfirm then
+                -- Caminho direto apenas com resultado claro e estado correspondente.
+                local clearNonTarget = not initial and not run.suspectedTarget and hint
+                    and not targetMatches(run, equipped) and sameResult(run, hint, equipped)
+                    and (changed or (run.directResult and spent))
+                if clearNonTarget then
+                    local entry = run.catalog[norm(equipped)]
+                    return "confirmed", entry and entry.name or equipped
+                end
                 if not sameResult(run, candidate, equipped) then candidate, since = equipped, os.clock() end
                 local stability = initial and run.flow and run.flow.reason == "verify" and run.flow.pending
                     and not targetMatches(run, equipped) and 1.5 or UI_STABLE_TIME
@@ -733,9 +759,14 @@ local function stableEquipped(run, before, hint, initial)
 end
 
 local function invokeRoll(run, remote)
+    if run.cancelled or not controller.alive then return nil, "stopped" end
     local reply, completed
     controller.inFlight = (controller.inFlight or 0) + 1
     task.spawn(function()
+        if run.cancelled or not controller.alive then
+            controller.inFlight = math.max(0, (controller.inFlight or 0) - 1)
+            return
+        end
         local response = table.pack(pcall(function() return remote:InvokeServer(run.spinType == "Lucky") end))
         controller.inFlight = math.max(0, (controller.inFlight or 0) - 1)
         if not run.cancelled and controller.alive then reply, completed = response, true end
@@ -785,7 +816,7 @@ local function runRolls(run)
         run.done, run.recoveries, run.flow, run.baseline = 0, 0, nil, balance
         record(run.mode.plural .. ": devolucao completa observada. Saldo " .. balanceText(balance) .. "; novo lote liberado.")
     end
-    if not state.pendingBatch then run.baseline = nil end
+    if not state.pendingBatch and run.flow then run.baseline = nil end
     if not run.baseline then
         local status, balance = waitBalance(run)
         if status == "stopped" then return "stopped" end
@@ -814,6 +845,7 @@ local function runRolls(run)
         run.pending = true
         run.eventResult = nil
         run.suspectedTarget = false
+        run.directResult = false
         local reply
         local delays = { 0.35, 0.8, 1.6 }
         for attempt = 1, 4 do
@@ -887,6 +919,11 @@ local function runRolls(run)
             rejectedRounds = 0
             local hint, possible = resultName(run, table.unpack(reply, 2, reply.n))
             if possible then run.suspectedTarget = true end
+            if hint and not possible then
+                for i = 2, reply.n do
+                    if type(reply[i]) == "string" and sameResult(run, reply[i], hint) then run.directResult = true end
+                end
+            end
             record(run.mode.plural .. ": pedido " .. run.done .. "/" .. run.limit .. "; aguardando confirmacao no slot e na tela.")
             local status, name = stableEquipped(run, last, hint, false)
             run.pending = false
@@ -895,10 +932,9 @@ local function runRolls(run)
             run.beforeName = name
             run.unconfirmed = false
             run.recoveries = 0
-            if not checkpoint(run, "verify") then
-                run.hardStop = true
-                return "error", "Falha ao salvar o resultado do giro; nenhum novo pedido enviado."
-            end
+            -- A reserva anterior ja protege este pedido no disco. Atualiza o resultado
+            -- em memoria; o proximo pedido ou o fim do lote grava o novo estado.
+            checkpoint(run, "verify", false)
         end
     end
     return "limit", run.done
@@ -939,6 +975,8 @@ local function stopMode(mode, reset)
         if mode.refreshCatalog then mode.refreshCatalog(true) end
     end
     saveState()
+    flushDiagnostics()
+    if mode.setAutoState then mode.setAutoState(false) end
     notify("Diamond Store | " .. mode.plural, reset
         and "Parado e alvo redefinido. Webhook preservado."
         or "Parada solicitada. Um giro ja enviado pode terminar; nao havera novo giro nem rollback.")
@@ -1059,7 +1097,7 @@ local function queueResume()
         return false
     end
     local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. SELF_URL .. '"); '
-        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v4",1,true),'
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v5",1,true),'
         .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
         .. 'local f,e=loadstring(s); assert(f,e); f() end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
     local ok, response = pcall(queue, loader)
@@ -1118,6 +1156,7 @@ local function beginRejoin(run, reason)
     end
     local rejoinDelay = run.waitingRefund and math.min(30, 5 * 2 ^ (run.recoveries or 1))
         or (reason == "verify" and math.min(15, 2 ^ (run.recoveries or 1)) or 0.2)
+    flushDiagnostics()
     task.delay(rejoinDelay, attemptTeleport)
     return true
 end
@@ -1189,6 +1228,7 @@ local function startMode(mode, automatic)
     if not automatic then state.resumeFlow = nil; state.resumeMode = "" end
     busy = true
     activeRun = run
+    if mode.setAutoState then mode.setAutoState(true) end
     state.lastMode = mode.key
     state.resumeMode = ""
     saveState()
@@ -1269,6 +1309,8 @@ local function startMode(mode, automatic)
         end
         activeRun = nil
         busy = false
+        if not controller.rejoining and mode.setAutoState then mode.setAutoState(false) end
+        flushDiagnostics()
     end)
 end
 
@@ -1348,7 +1390,7 @@ local function buildModeTab(mode)
         if not ok then error("Falha ao atualizar os seletores ModernV2: " .. tostring(err)) end
         signature = newSignature
         settings.target = settings.targets[1]
-        if stateChanged then saveState() end
+        if stateChanged and ready then saveState() end
         return #entries
     end
     mode.refreshCatalog = refreshCatalog
@@ -1444,6 +1486,23 @@ local function buildModeTab(mode)
             saveState()
         end,
     })
+    mode.autoControl = section:AddToggle({
+        Name = "Girar automaticamente", Default = false, Flag = mode.key .. "_auto_loop",
+        Callback = function(value)
+            if not ready or mode.uiUpdating or not controller.alive then return end
+            if value == true then startMode(mode) else stopMode(mode, false) end
+            local running = (busy and activeRun and activeRun.mode == mode)
+                or (controller.rejoining and controller.rejoinRun and controller.rejoinRun.mode == mode)
+                or controller.requestedMode == mode.key
+            mode.setAutoState(running == true)
+        end,
+    })
+    mode.setAutoState = function(value)
+        local previousUpdating = mode.uiUpdating
+        mode.uiUpdating = true
+        pcall(function() mode.autoControl:SetValue(value == true) end)
+        mode.uiUpdating = previousUpdating
+    end
     section:AddButton({ Name = "Iniciar giros", Callback = function() startMode(mode) end })
     section:AddButton({ Name = "Parar giros", Callback = function() stopMode(mode, false) end })
     section:AddButton({ Name = "Parar e redefinir", Callback = function() stopMode(mode, true) end })
@@ -1519,7 +1578,7 @@ buildModeTab(modes.ability)
 
 local discordTab = Window:AddTab({ Name = "Discord", Icon = "bell" })
 local discordSection = discordTab:AddSection({ Name = "AVISOS DE ESTILOS E HABILIDADES", Position = "Center" })
-addInput(discordSection, {
+local webhookControl = addInput(discordSection, {
     Name = "URL do webhook", Placeholder = "https://discord.com/api/webhooks/...", Default = state.webhook,
     Flag = "shared_webhook",
     Callback = function(value)
@@ -1529,7 +1588,7 @@ addInput(discordSection, {
         notify("Diamond Store | Discord", "Webhook salvo. Nao compartilhe a URL nem o arquivo de estado.")
     end,
 })
-discordSection:AddToggle({
+local webhookToggle = discordSection:AddToggle({
     Name = "Avisar quando obter o alvo", Default = state.webhookEnabled, Flag = "shared_discordEnabled",
     Callback = function(value)
         if not ready then return end
@@ -1538,11 +1597,66 @@ discordSection:AddToggle({
     end,
 })
 discordSection:AddButton({
+    Name = "Testar webhook agora", Icon = "send",
+    Callback = function()
+        local url, requestFn = trim(state.webhook), getRequestFunction()
+        if not validWebhook(url) then notify("Diamond Store | Discord", "Confira a URL do webhook antes do teste."); return end
+        if not requestFn then notify("Diamond Store | Discord", "Seu executor nao suporta HTTP POST."); return end
+        task.spawn(function()
+            local ok, response = pcall(function()
+                return requestFn({
+                    Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
+                    Body = HttpService:JSONEncode({
+                        username = "Diamond Store", allowed_mentions = { parse = {} },
+                        embeds = {{ title = "💎 DIAMOND STORE | TESTE DE WEBHOOK",
+                            description = "Teste manual de conexao. Nenhum giro foi realizado.", color = 0x009DFF,
+                            fields = {{ name = "Conta Roblox", value = tostring(LocalPlayer.DisplayName) .. " (@" .. tostring(LocalPlayer.Name) .. ")" }},
+                            timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ") }},
+                    }),
+                })
+            end)
+            local code = ok and type(response) == "table" and tonumber(response.StatusCode or response.Status or response.status)
+            notify("Diamond Store | Discord", code and code >= 200 and code < 300
+                and "Teste recebido pelo Discord!" or "Falha no teste. Confira o webhook e a rede.", 6)
+        end)
+    end,
+})
+discordSection:AddButton({
     Name = "Ver status dos avisos",
     Callback = function()
         notify("Diamond Store | Discord", (state.webhookEnabled and "Avisos ativados" or "Avisos desativados")
             .. " | Webhook: " .. (validWebhook(state.webhook) and "configurado" or "ausente/invalido")
             .. ". Apenas alvos obtidos em giros desta execucao geram aviso.", 7)
+    end,
+})
+
+local diagnosticTab = Window:AddTab({ Name = "Diagnostico", Icon = "stethoscope" })
+local diagnosticSection = diagnosticTab:AddSection({ Name = "VERIFICAR SISTEMA", Position = "Center" })
+local diagnosticReport = diagnosticSection:AddParagraph({
+    Name = "Situacao atual", RichText = false,
+    Content = "Clique em Verificar integracao para conferir estilos, habilidades, saldo e ultimo evento sem realizar giros.",
+})
+diagnosticSection:AddButton({
+    Name = "Verificar integracao",
+    Callback = function()
+        local lines = {}
+        for _, key in ipairs({ "style", "ability" }) do
+            local mode = modes[key]
+            local equipped, slot = getEquipped(mode)
+            local remote = getRemote(mode.service, "Roll", 0)
+            table.insert(lines, mode.plural .. ": atual " .. tostring(getCurrent(mode) or "indisponivel")
+                .. " | slot " .. tostring(slot or "indisponivel") .. ": " .. tostring(equipped or "indisponivel")
+                .. " | giro " .. (remote and "OK" or "AUSENTE")
+                .. " | saldo " .. balanceText(readResource(mode, mode.settings.spinType)))
+        end
+        local operation = controller.rejoining and "Reconectando" or (busy and "Em operacao" or "Aguardando acao")
+        if state.pendingBatch and state.pendingBatch.reason == "rollback" then operation = operation .. " | aguardando devolucao do lote" end
+        table.insert(lines, "Situacao: " .. operation .. " | HTTP POST: " .. (getRequestFunction() and "disponivel" or "indisponivel")
+            .. " | Webhook: " .. (validWebhook(state.webhook) and "configurado" or "ausente/invalido"))
+        table.insert(lines, "Ultimo evento: " .. tostring(diagnostics[#diagnostics] or "nenhum"))
+        diagnosticReport:SetContent(table.concat(lines, "\n"))
+        flushDiagnostics()
+        notify("Diamond Store | Diagnostico", "Resultado atualizado nesta aba. Nenhum giro realizado.", 5)
     end,
 })
 
@@ -1558,7 +1672,7 @@ configSection:AddButton({
         notify("Diamond Store", copied and "Diagnostico copiado. Cole na conversa." or "Diagnostico registrado no console e salvo quando permitido.", 6)
     end,
 })
-configSection:AddToggle({
+local autoStartControl = configSection:AddToggle({
     Name = "Iniciar automaticamente ao executar",
     Default = state.autoStart,
     Callback = function(value)
@@ -1580,6 +1694,58 @@ configSection:AddButton({
     end,
 })
 configSection:AddButton({
+    Name = "Carregar configuracao",
+    Callback = function()
+        if busy or controller.preparing or controller.rejoining or (controller.inFlight or 0) > 0 then
+            notify("Diamond Store", "Aguarde a operacao atual antes de carregar as preferencias."); return
+        end
+        local ok, data = pcall(function()
+            if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
+            local path = isfile(STATE_FILE) and STATE_FILE or (isfile(LEGACY_STATE_FILE) and LEGACY_STATE_FILE or nil)
+            return path and HttpService:JSONDecode(readfile(path)) or nil
+        end)
+        if not ok or type(data) ~= "table" then notify("Diamond Store", "Nenhuma configuracao valida encontrada."); return end
+        if (data.userId and data.userId ~= LocalPlayer.UserId) or (data.placeId and data.placeId ~= game.PlaceId) then
+            notify("Diamond Store", "Essa configuracao pertence a outra conta ou jogo."); return
+        end
+        local wasReady = ready
+        ready = false
+        controller.autoMode, controller.requestedMode = nil, nil
+        local applied, err = pcall(function()
+            for _, key in ipairs({ "style", "ability" }) do
+                local mode = modes[key]
+                local prefs = defaults()
+                loadMode(prefs, key == "style" and data or data.ability)
+                loadMode(mode.settings, prefs)
+                mode.pendingTargets = {}
+                for i = 1, 4 do
+                    mode.pendingTargets[i] = prefs.targets[i] ~= "" and prefs.targets[i] or prefs.pendingTargets[i]
+                    mode.settings.targets[i] = ""
+                end
+                mode.settings.pendingTargets = mode.pendingTargets
+                mode.settings.target = ""
+                mode.limitValid = true
+                mode.spinControl:SetValue(prefs.spinType)
+                mode.limitControl:SetValue(tostring(prefs.limit))
+                mode.rarityControl:SetValue(prefs.rarity)
+                mode.refreshCatalog(true)
+                mode.setAutoState(false)
+            end
+            if type(data.webhook) == "string" then state.webhook = trim(data.webhook) end
+            if type(data.webhookEnabled) == "boolean" then state.webhookEnabled = data.webhookEnabled end
+            if type(data.autoStart) == "boolean" then state.autoStart = data.autoStart end
+            webhookControl:SetValue(state.webhook)
+            webhookToggle:SetValue(state.webhookEnabled)
+            autoStartControl:SetValue(state.autoStart)
+        end)
+        ready = wasReady
+        if applied then saveState() end
+        if not applied then record("Falha ao aplicar preferencias: " .. tostring(err)) end
+        notify("Diamond Store", applied and "Configuracao carregada. Use Girar automaticamente para iniciar."
+            or "Nao consegui aplicar a configuracao aos controles.", 6)
+    end,
+})
+configSection:AddButton({
     Name = "Parar tudo",
     Callback = function()
         pendingResumeCancelled = true
@@ -1591,7 +1757,9 @@ configSection:AddButton({
         state.resumeFlow = nil
         state.paused = true
         controller.rejoining = false
+        for _, mode in pairs(modes) do if mode.setAutoState then mode.setAutoState(false) end end
         saveState()
+        flushDiagnostics()
         notify("Diamond Store", "Parada solicitada. Nenhum novo giro sera enviado.")
     end,
 })

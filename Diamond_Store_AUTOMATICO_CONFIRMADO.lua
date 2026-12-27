@@ -1,5 +1,5 @@
--- DIAMOND_STORE_ENGINE single-mode-v5
--- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
+-- DIAMOND_STORE_ENGINE single-mode-v6
+-- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
 -- DIAMOND STORE | Fluxo direto nos resultados claros; confirmacao de alvo e saldo preservada.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
 -- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
@@ -25,6 +25,7 @@ local DEFAULT_LIMIT = 10
 local RESULT_TIMEOUT = 10
 local SELF_URL = "https://raw.githubusercontent.com/paulalopezdesousa-art/Diamond-Store-Script/main/Diamond_Store_AUTOMATICO_CONFIRMADO.lua"
 local UI_STABLE_TIME = 0.6
+local SLOT_MISMATCH_TIME = 1.2
 local NONE = "-- Nenhum --"
 local ready = false
 local busy = false
@@ -38,7 +39,7 @@ if type(Environment.getgenv) == "function" then
 end
 local logFile = "DiamondStore_diagnostico_" .. tostring(LocalPlayer.UserId) .. ".txt"
 local diagnostics = {}
-local controller = { version = "single-mode-v5", alive = true, connections = {}, dropdowns = {} }
+local controller = { version = "single-mode-v6", alive = true, connections = {}, dropdowns = {} }
 
 local logDirty, logScheduled = false, false
 local function flushDiagnostics()
@@ -349,7 +350,8 @@ local function getEquipped(mode)
     for _, slot in ipairs(slots:GetChildren()) do
         local subheader = slot:FindFirstChild("Subheader")
         local title = slot:FindFirstChild("Title")
-        if subheader and title and (subheader:IsA("TextLabel") or subheader:IsA("TextButton"))
+        if slot.Name:match("^Slot%d+$") and subheader and title
+            and (subheader:IsA("TextLabel") or subheader:IsA("TextButton"))
             and (title:IsA("TextLabel") or title:IsA("TextButton")) then
             local status = norm(subheader.Text)
             if status == "equipped" or status == "equipado" then
@@ -694,20 +696,51 @@ local function resultName(run, ...)
     return count == 1 and only or nil, sawTarget
 end
 
+-- Espera somente quando a leitura do slot falta ou diverge. O caso normal e direto.
+local function readRunSlot(run, timeout)
+    local deadline = os.clock() + math.max(0, timeout or RESULT_TIMEOUT)
+    local differentSlot, since
+    repeat
+        if run.cancelled or not controller.alive then return "stopped" end
+        local equipped, slot = getEquipped(run.mode)
+        local current = getCurrent(run.mode)
+        if current and equipped and slot and sameResult(run, current, equipped) then
+            if not run.slot or slot == run.slot then return "ready", equipped, slot end
+            if differentSlot ~= slot then differentSlot, since = slot, os.clock() end
+            if os.clock() - since >= SLOT_MISMATCH_TIME then
+                run.hardStop = true
+                local message = "A tela confirmou outro slot equipado (" .. tostring(run.slot)
+                    .. " -> " .. tostring(slot) .. "). Giros interrompidos."
+                record(run.mode.plural .. ": " .. message)
+                return "error", message
+            end
+        else differentSlot, since = nil, nil end
+        if os.clock() >= deadline then
+            return "uncertain", "Leitura do slot ainda instavel. Atualizando sem enviar outro giro."
+        end
+        RunService.Heartbeat:Wait()
+    until false
+end
+
 -- Sem consenso entre a tela e o slot, nao anuncia sucesso e nao envia outro giro.
 local function stableEquipped(run, before, hint, initial)
     local deadline = os.clock() + RESULT_TIMEOUT
-    local candidate, since
+    local candidate, candidateSlot, since
+    -- Apos rollback o saldo ainda precisa ser conferido; o slot salvo nao e
+    -- uma selecao atual da nova sessao. So sera substituido apos a devolucao.
+    local refundSelection = initial and run.flow
+        and (run.flow.reason == "rollback" or run.flow.reason == "refund_failed")
     while true do
         if run.cancelled or not controller.alive then return "stopped" end
         local current = getCurrent(run.mode)
         local equipped, slot = getEquipped(run.mode)
-        if not initial and (targetMatches(run, current) or targetMatches(run, equipped)) then run.suspectedTarget = true end
-        if run.slot and slot and run.slot ~= slot then
-            run.hardStop = true
-            return "error", "O slot equipado mudou. Giros parados para preservar a conta."
+        if run.slot and not refundSelection and slot ~= run.slot then
+            local status, value, actualSlot = readRunSlot(run, deadline - os.clock())
+            if status ~= "ready" then return status, value end
+            equipped, slot, current = value, actualSlot, getCurrent(run.mode)
+            candidate, candidateSlot, since = nil, nil, nil
         end
-        run.slot = run.slot or slot
+        if not initial and (targetMatches(run, current) or targetMatches(run, equipped)) then run.suspectedTarget = true end
         if run.eventResult then
             local eventName, eventTarget = resultName(run, table.unpack(run.eventResult, 1, run.eventResult.n))
             if eventTarget then run.suspectedTarget = true end
@@ -735,21 +768,26 @@ local function stableEquipped(run, before, hint, initial)
                     local entry = run.catalog[norm(equipped)]
                     return "confirmed", entry and entry.name or equipped
                 end
-                if not sameResult(run, candidate, equipped) then candidate, since = equipped, os.clock() end
+                if candidateSlot ~= slot or not sameResult(run, candidate, equipped) then
+                    candidate, candidateSlot, since = equipped, slot, os.clock()
+                end
                 local stability = initial and run.flow and run.flow.reason == "verify" and run.flow.pending
                     and not targetMatches(run, equipped) and 1.5 or UI_STABLE_TIME
                 if os.clock() - since >= stability then
                     local entry = run.catalog[norm(equipped)]
                     local name = entry and entry.name or equipped
-                    if initial then return "initial", name end
+                    if initial then
+                        if not refundSelection then run.slot = slot end
+                        return "initial", name, slot
+                    end
                     if targetMatches(run, name) then
                         run.confirmedTarget = name
                         return "found", name
                     end
                     return "confirmed", name
                 end
-            else candidate, since = nil, nil end
-        else candidate, since = nil, nil end
+            else candidate, candidateSlot, since = nil, nil, nil end
+        else candidate, candidateSlot, since = nil, nil, nil end
         if os.clock() >= deadline then
             record(run.mode.plural .. ": sem consenso final entre tela e slot; nenhum sucesso foi anunciado.")
             return "uncertain", "Resultado ainda sem consenso entre tela e slot. Vou reconectar para atualizar a leitura sem sobrescrever um possivel alvo."
@@ -782,10 +820,12 @@ end
 
 local function runRolls(run)
     if run.cancelled then return "stopped" end
-    local initialStatus, initialName = stableEquipped(run, nil, nil, true)
+    local initialStatus, initialName, initialSlot = stableEquipped(run, nil, nil, true)
     if initialStatus ~= "initial" then return initialStatus, initialName end
     run.beforeName = initialName
-    if targetMatches(run, initialName) then
+    local refundSlotChanged = run.flow and (run.flow.reason == "rollback" or run.flow.reason == "refund_failed")
+        and run.slot ~= initialSlot
+    if targetMatches(run, initialName) and not refundSlotChanged then
         if run.flow and run.flow.reason == "verify" and run.flow.pending and run.flow.batchDone > 0
             and not targetMatches(run, run.flow.beforeName) then
             run.done = math.max(run.done, run.flow.batchDone)
@@ -806,6 +846,13 @@ local function runRolls(run)
         local status, balance = waitBalance(run, run.baseline)
         if status == "stopped" then return "stopped" end
         if status ~= "ready" then return "refund_wait", "A devolucao completa ainda nao foi confirmada. Continuando a recuperacao automaticamente." end
+        local equipped, slot = getEquipped(run.mode)
+        if slot ~= initialSlot or not sameResult(run, equipped, initialName)
+            or not sameResult(run, getCurrent(run.mode), equipped) then
+            local selectionStatus, name, actualSlot = stableEquipped(run, nil, nil, true)
+            if selectionStatus ~= "initial" then return selectionStatus, name end
+            initialName, initialSlot = name, actualSlot
+        end
         local oldBatch, oldFlow = state.pendingBatch, state.resumeFlow
         state.pendingBatch, state.resumeFlow = nil, nil
         if not saveState() then
@@ -814,7 +861,9 @@ local function runRolls(run)
             return "error", "Nao consegui salvar a confirmacao do saldo; nenhum novo lote enviado."
         end
         run.done, run.recoveries, run.flow, run.baseline = 0, 0, nil, balance
+        run.slot, run.beforeName = initialSlot, initialName
         record(run.mode.plural .. ": devolucao completa observada. Saldo " .. balanceText(balance) .. "; novo lote liberado.")
+        if targetMatches(run, initialName) then return "already", initialName end
     end
     if not state.pendingBatch and run.flow then run.baseline = nil end
     if not run.baseline then
@@ -850,8 +899,8 @@ local function runRolls(run)
         local delays = { 0.35, 0.8, 1.6 }
         for attempt = 1, 4 do
             if run.cancelled then return "stopped" end
-            local equipped, slot = getEquipped(run.mode)
-            if run.slot and slot and run.slot ~= slot then run.hardStop = true; return "error", "O slot equipado mudou. Giros parados." end
+            local slotStatus, equipped = readRunSlot(run)
+            if slotStatus ~= "ready" then return slotStatus, equipped end
             -- Mudanca fora de um pedido confirmado: nao considera que foi um premio.
             if equipped and not sameResult(run, equipped, last) then
                 return "uncertain", "O resultado mudou fora do giro esperado. Parei sem anunciar sucesso; confira o slot."
@@ -893,8 +942,9 @@ local function runRolls(run)
             local untilTime = os.clock() + delays[attempt]
             repeat
                 if run.cancelled then return "stopped" end
-                local now, nowSlot = getEquipped(run.mode)
-                if (run.slot and nowSlot and run.slot ~= nowSlot) or (now and not sameResult(run, now, last)) then
+                local slotStatus, now = readRunSlot(run)
+                if slotStatus ~= "ready" then return slotStatus, now end
+                if now and not sameResult(run, now, last) then
                     return "uncertain", "Slot ou resultado mudou durante a espera. Parei sem novo giro nem anuncio."
                 end
                 RunService.Heartbeat:Wait()
@@ -909,8 +959,9 @@ local function runRolls(run)
             local deadline = os.clock() + delay
             repeat
                 if run.cancelled or not controller.alive then return "stopped" end
-                local now, nowSlot = getEquipped(run.mode)
-                if (run.slot and nowSlot and run.slot ~= nowSlot) or (now and not sameResult(run, now, last)) then
+                local slotStatus, now = readRunSlot(run)
+                if slotStatus ~= "ready" then return slotStatus, now end
+                if now and not sameResult(run, now, last) then
                     return "uncertain", "O slot mudou durante a espera; verificando antes do proximo pedido."
                 end
                 RunService.Heartbeat:Wait()
@@ -1097,7 +1148,7 @@ local function queueResume()
         return false
     end
     local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. SELF_URL .. '"); '
-        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v5",1,true),'
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v6",1,true),'
         .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
         .. 'local f,e=loadstring(s); assert(f,e); f() end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
     local ok, response = pcall(queue, loader)

@@ -1,5 +1,5 @@
--- DIAMOND_STORE_ENGINE single-mode-v7
--- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v6; DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
+-- DIAMOND_STORE_ENGINE single-mode-v8
+-- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v7; DIAMOND_STORE_ENGINE single-mode-v6; DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
 -- DIAMOND STORE | Fluxo direto nos resultados claros; confirmacao de alvo e saldo preservada.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
 -- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
@@ -24,6 +24,14 @@ local BALANCE_STABLE_TIME = 1
 local DEFAULT_LIMIT = 10
 local RESULT_TIMEOUT = 10
 local SELF_URL = "https://raw.githubusercontent.com/paulalopezdesousa-art/Diamond-Store-Script/main/Diamond_Store_AUTOMATICO_CONFIRMADO.lua"
+-- O carregador pode fornecer a URL da revisao exata. Essa mesma revisao
+-- sera reutilizada no relogin, sem depender da propagacao do cache de main.
+local suppliedUrl = ...
+local pinnedSource = false
+if type(suppliedUrl) == "string" then
+    local revision = suppliedUrl:match("^https://raw%.githubusercontent%.com/paulalopezdesousa%-art/Diamond%-Store%-Script/([0-9a-f]+)/Diamond_Store_AUTOMATICO_CONFIRMADO%.lua$")
+    if revision and #revision == 40 then SELF_URL, pinnedSource = suppliedUrl, true end
+end
 local UI_STABLE_TIME = 0.6
 local SLOT_MISMATCH_TIME = 1.2
 local NONE = "-- Nenhum --"
@@ -39,7 +47,7 @@ if type(Environment.getgenv) == "function" then
 end
 local logFile = "DiamondStore_diagnostico_" .. tostring(LocalPlayer.UserId) .. ".txt"
 local diagnostics = {}
-local controller = { version = "single-mode-v7", alive = true, loading = true, connections = {}, dropdowns = {} }
+local controller = { version = "single-mode-v8", alive = true, loading = true, connections = {}, dropdowns = {} }
 
 local logDirty, logScheduled = false, false
 local function flushDiagnostics()
@@ -1160,10 +1168,12 @@ local function queueResume()
         record("Retomada: executor sem queue_on_teleport; o arquivo precisa estar no AutoExec.")
         return false
     end
-    local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. SELF_URL .. '"); '
-        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v7",1,true),'
+    local resumeUrl = SELF_URL
+    if not pinnedSource then resumeUrl = resumeUrl .. "?diamond_version=" .. controller.version .. "&t=" .. tostring(os.time()) end
+    local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. resumeUrl .. '"); '
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v8",1,true),'
         .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
-        .. 'local f,e=loadstring(s); assert(f,e); f() end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
+        .. 'local f,e=loadstring(s); assert(f,e); f("' .. resumeUrl .. '") end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
     local ok, response = pcall(queue, loader)
     ok = ok and response ~= false
     record(ok and "Retomada automatica registrada para a proxima conexao." or "Executor recusou o registro da retomada; usando AutoExec se configurado.")

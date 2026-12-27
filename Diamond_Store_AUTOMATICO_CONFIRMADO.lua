@@ -1,5 +1,5 @@
--- DIAMOND_STORE_ENGINE single-mode-v9
--- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v8; DIAMOND_STORE_ENGINE single-mode-v7; DIAMOND_STORE_ENGINE single-mode-v6; DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
+-- DIAMOND_STORE_ENGINE single-mode-v10
+-- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v9; DIAMOND_STORE_ENGINE single-mode-v8; DIAMOND_STORE_ENGINE single-mode-v7; DIAMOND_STORE_ENGINE single-mode-v6; DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
 -- DIAMOND STORE | Sem espera por devolucao ou lote pendente; parada no alvo preservada.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
 -- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
@@ -45,7 +45,7 @@ if type(Environment.getgenv) == "function" then
 end
 local logFile = "DiamondStore_diagnostico_" .. tostring(LocalPlayer.UserId) .. ".txt"
 local diagnostics = {}
-local controller = { version = "single-mode-v9", alive = true, loading = true, connections = {}, dropdowns = {} }
+local controller = { version = "single-mode-v10", alive = true, loading = true, connections = {}, dropdowns = {} }
 
 local logDirty, logScheduled = false, false
 local function flushDiagnostics()
@@ -113,6 +113,8 @@ state.autoStart = true
 state.resumeFlow = nil
 state.paused = false
 state.pendingBatch = nil
+state.unfinished = nil
+local resumeCancelled = false
 state.userId = LocalPlayer.UserId
 state.placeId = game.PlaceId
 
@@ -141,6 +143,14 @@ local function loadMode(destination, source)
     if type(source.rarity) == "string" then destination.rarity = trim(source.rarity) end
 end
 
+local function loadUnfinished(value)
+    if type(value) ~= "table" or (value.mode ~= "style" and value.mode ~= "ability") then return nil end
+    if value.phase ~= "rolling" and value.phase ~= "rollback_attempted" then return nil end
+    return { mode = value.mode, phase = value.phase,
+        beforeName = type(value.beforeName) == "string" and value.beforeName or "",
+        possibleTarget = value.possibleTarget == true }
+end
+
 pcall(function()
     if type(isfile) ~= "function" or type(readfile) ~= "function" then return end
     local path = isfile(STATE_FILE) and STATE_FILE or (isfile(LEGACY_STATE_FILE) and LEGACY_STATE_FILE or nil)
@@ -156,6 +166,8 @@ pcall(function()
     if sameAccount then
         local legacyPending = type(data.pendingBatch) == "table" or type(data.resumeFlow) == "table"
         state.paused = not legacyPending and data.paused == true
+        resumeCancelled = state.paused or data.autoStart == false
+        state.unfinished = loadUnfinished(data.unfinished)
         if legacyPending then record("Pendencia antiga ignorada: giros sem espera pela devolucao do saldo.") end
     end
     if type(data.autoStart) == "boolean" then state.autoStart = sameAccount and data.autoStart end
@@ -165,12 +177,14 @@ pcall(function()
 end)
 
 -- Retomada leva apenas preferencias; nao carrega dividas, saldos ou contadores antigos.
-if type(suppliedResume) == "table" and suppliedResume.userId == LocalPlayer.UserId
+if not resumeCancelled and type(suppliedResume) == "table" and suppliedResume.userId == LocalPlayer.UserId
     and suppliedResume.placeId == game.PlaceId
     and (suppliedResume.mode == "style" or suppliedResume.mode == "ability") then
     loadMode(suppliedResume.mode == "style" and state or state.ability, suppliedResume)
     state.lastMode, state.resumeMode = suppliedResume.mode, suppliedResume.mode
     state.autoStart, state.paused = suppliedResume.autoStart ~= false, false
+    if suppliedResume.unfinished == false then state.unfinished = nil
+    elseif suppliedResume.unfinished ~= nil then state.unfinished = loadUnfinished(suppliedResume.unfinished) end
 end
 state.resumeFlow, state.pendingBatch = nil, nil
 
@@ -207,6 +221,7 @@ function controller:Stop()
         if mode.setAutoState then mode.setAutoState(false) end
     end
     flushDiagnostics()
+    state.unfinished = nil
     state.paused = true
     state.resumeMode = ""
     state.resumeFlow = nil
@@ -289,7 +304,7 @@ if type(Window.OnDestroy) == "function" then
         controller.connections = {}
     end)
 end
-record("Painel ModernV2 original carregado. Versao single-mode-v9: sem espera por devolucao ou lote pendente.")
+record("Painel ModernV2 original carregado. Versao single-mode-v10: sem espera por devolucao ou lote pendente.")
 
 local function notify(title, content, duration)
     pcall(function()
@@ -517,6 +532,11 @@ local function dataRollback(run)
     local reply
     controller.inFlight = (controller.inFlight or 0) + 1
     task.spawn(function()
+        if not controller.alive or (run and run.cancelled) then
+            controller.inFlight = math.max(0, (controller.inFlight or 0) - 1)
+            return
+        end
+        if run then run.rollbackDispatched = true end
         local response = table.pack(pcall(function() return remote:InvokeServer("MouseButton1", true, "Spike\xE2\x80\x8B\x8F") end))
         controller.inFlight = math.max(0, (controller.inFlight or 0) - 1)
         if controller.alive and not (run and run.cancelled) then reply = response end
@@ -657,6 +677,15 @@ local function readRunSlot(run, timeout)
     until false
 end
 
+local function rememberTargetSuspicion(run)
+    run.suspectedTarget = true
+    local previous = state.unfinished
+    if previous and previous.mode == run.mode.key and previous.phase == "rolling" and not previous.possibleTarget then
+        previous.possibleTarget = true
+        saveState()
+    end
+end
+
 -- Sem consenso entre a tela e o slot, nao anuncia sucesso e nao envia outro giro.
 local function stableEquipped(run, before, hint, initial)
     local deadline = os.clock() + RESULT_TIMEOUT
@@ -671,10 +700,10 @@ local function stableEquipped(run, before, hint, initial)
             equipped, slot, current = value, actualSlot, getCurrent(run.mode)
             candidate, candidateSlot, since = nil, nil, nil
         end
-        if not initial and (targetMatches(run, current) or targetMatches(run, equipped)) then run.suspectedTarget = true end
+        if not initial and (targetMatches(run, current) or targetMatches(run, equipped)) then rememberTargetSuspicion(run) end
         if run.eventResult then
             local eventName, eventTarget = resultName(run, table.unpack(run.eventResult, 1, run.eventResult.n))
-            if eventTarget then run.suspectedTarget = true end
+            if eventTarget then rememberTargetSuspicion(run) end
             if eventName then hint = eventName end
         end
         local coherent = current and equipped and slot and sameResult(run, current, equipped)
@@ -726,7 +755,46 @@ local function stableEquipped(run, before, hint, initial)
     end
 end
 
+-- Uma unica tentativa por encerramento; nunca sobrepoe um pedido pendente
+-- nem aplica rollback quando ha indicacao de um dos alvos escolhidos.
+local function tryRoundRollback(run, reason)
+    if run.cancelled or not controller.alive or run.rollbackAttempted then return false end
+    local observed, current, equipped = pcall(function() return getCurrent(run.mode), getEquipped(run.mode) end)
+    local previous = state.unfinished
+    if not observed or run.suspectedTarget or run.confirmedTarget
+        or (previous and previous.mode == run.mode.key and previous.possibleTarget)
+        or targetMatches(run, current) or targetMatches(run, equipped) then
+        if observed and (targetMatches(run, current) or targetMatches(run, equipped)) then rememberTargetSuspicion(run) end
+        record(run.mode.plural .. ": rollback preservado para conferir possivel alvo; motivo=" .. tostring(reason) .. ".")
+        return false
+    end
+    if (controller.inFlight or 0) > 0 then
+        record(run.mode.plural .. ": pedido ainda em andamento; tentativa de rollback adiada para a retomada.")
+        return false
+    end
+    run.rollbackAttempted = true
+    run.rollbackDispatched = false
+    record(run.mode.plural .. ": tentativa de rollback antes de continuar; motivo=" .. tostring(reason) .. ".")
+    local ok, success, response = pcall(dataRollback, run)
+    if run.rollbackDispatched and state.unfinished and state.unfinished.mode == run.mode.key then
+        state.unfinished.phase = "rollback_attempted"
+        saveState()
+    end
+    if not run.cancelled then
+        record("Rollback: " .. ((ok and success and response ~= false)
+            and "chamada concluida; devolucao nao verificada" or "chamada falhou, foi recusada ou nao foi enviada")
+            .. ". Retomada sem espera por saldo.")
+    end
+    return run.rollbackDispatched
+end
+
 local function invokeRoll(run, remote)
+    if run.cancelled or not controller.alive then return nil, "stopped" end
+    if not run.journalStarted then
+        state.unfinished = { mode = run.mode.key, phase = "rolling", beforeName = run.beforeName or "", possibleTarget = false }
+        run.journalStarted = true
+        saveState() -- melhor esforco; nao condiciona o envio do giro
+    end
     if run.cancelled or not controller.alive then return nil, "stopped" end
     local reply, completed
     controller.inFlight = (controller.inFlight or 0) + 1
@@ -745,6 +813,7 @@ local function invokeRoll(run, remote)
     end
     if run.cancelled or not controller.alive then return nil, "stopped" end
     if not completed then return nil, "uncertain" end
+    run.resultAt = os.clock()
     return reply
 end
 
@@ -755,6 +824,14 @@ local function runRolls(run)
     run.beforeName = initialName
     run.slot = initialSlot
     if targetMatches(run, initialName) then return "already", initialName end
+    local previous = state.unfinished
+    if previous and previous.mode == run.mode.key and previous.phase == "rolling" then
+        record(run.mode.plural .. ": retomando rodada interrompida antes de enviar novos giros.")
+        tryRoundRollback(run, "interrupcao anterior")
+        if run.cancelled then return "stopped" end
+    end
+    state.unfinished = nil
+    run.rollbackAttempted, run.rollbackDispatched = false, false
     run.baseline = readResource(run.mode, run.spinType) -- somente telemetria; nao bloqueia pedidos
     local roll = getRemote(run.mode.service, "Roll", 8)
     if not roll then return "error", run.mode.service .. "/Roll nao encontrado." end
@@ -764,7 +841,7 @@ local function runRolls(run)
             if not run.cancelled and run.pending then
                 run.eventResult = table.pack(...)
                 local _, possibleTarget = resultName(run, ...)
-                if possibleTarget then run.suspectedTarget = true end
+                if possibleTarget then rememberTargetSuspicion(run) end
             end
         end)
     end
@@ -775,6 +852,7 @@ local function runRolls(run)
         run.eventResult = nil
         run.suspectedTarget = false
         run.directResult = false
+        run.resultChecked = false
         local reply
         local delays = { 0.35, 0.8, 1.6 }
         for attempt = 1, 4 do
@@ -798,6 +876,7 @@ local function runRolls(run)
             if reply[2] ~= false then break end
             record(run.mode.plural .. ": pedido recusado, tentativa " .. attempt .. ".")
             local _, possible = resultName(run, table.unpack(reply, 2, reply.n))
+            if possible then rememberTargetSuspicion(run) end
             if possible or run.suspectedTarget then
                 return "uncertain", "Pedido recusado com indicacao de alvo. Parei para conferir; nao anunciei que foi obtido."
             end
@@ -837,19 +916,25 @@ local function runRolls(run)
         else
             rejectedRounds = 0
             local hint, possible = resultName(run, table.unpack(reply, 2, reply.n))
-            if possible then run.suspectedTarget = true end
+            if possible then rememberTargetSuspicion(run) end
             if hint and not possible then
                 for i = 2, reply.n do
                     if type(reply[i]) == "string" and sameResult(run, reply[i], hint) then run.directResult = true end
                 end
             end
             record(run.mode.plural .. ": pedido " .. run.done .. "/" .. run.limit .. "; lendo resultado.")
+            run.resultChecked = true
             local status, name = stableEquipped(run, last, hint, false)
             run.pending = false
             if status ~= "confirmed" then return status, name end
             last = name
             run.beforeName = name
             run.unconfirmed = false
+            run.suspectedTarget = false
+            if state.unfinished and state.unfinished.mode == run.mode.key and state.unfinished.possibleTarget then
+                state.unfinished.possibleTarget = false
+                saveState()
+            end
             run.recoveries = 0
         end
     end
@@ -1018,8 +1103,12 @@ local function queueResume(run)
     local resume = string.format("{userId=%d,placeId=%d,mode=%q,spinType=%q,limit=%d,rarity=%q,autoStart=%s,targets={%q,%q,%q,%q}}",
         LocalPlayer.UserId, game.PlaceId, run.mode.key, settings.spinType, settings.limit, settings.rarity,
         tostring(state.autoStart), settings.targets[1], settings.targets[2], settings.targets[3], settings.targets[4])
+    local interrupted = state.unfinished
+    local journal = interrupted and string.format("{mode=%q,phase=%q,beforeName=%q,possibleTarget=%s}",
+        interrupted.mode, interrupted.phase, interrupted.beforeName, tostring(interrupted.possibleTarget)) or "false"
+    resume = resume:sub(1, -2) .. ",unfinished=" .. journal .. "}"
     local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. resumeUrl .. '"); '
-        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v9",1,true),'
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v10",1,true),'
         .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
         .. 'local f,e=loadstring(s); assert(f,e); f("' .. resumeUrl .. '",' .. resume .. ') end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
     local ok, response = pcall(queue, loader)
@@ -1038,6 +1127,12 @@ end
 
 local function beginRejoin(run, reason)
     if run.cancelled or not controller.alive then return false end
+    if run.done > 0 then
+        tryRoundRollback(run, reason)
+        if run.cancelled or not controller.alive then return false end
+    elseif run.journalStarted and not run.unconfirmed then
+        state.unfinished = nil
+    end
     if reason == "verify" then
         run.recoveries = math.min((run.recoveries or 0) + 1, 3)
     end
@@ -1149,15 +1244,26 @@ local function startMode(mode, automatic)
             run.pending = false
             if run.eventConnection then pcall(function() run.eventConnection:Disconnect() end); run.eventConnection = nil end
             if not ok then
+                record("Falha durante a rodada: " .. tostring(status))
                 status, info = "error", "Erro ao ler os dados do jogo. Abra novamente a tela e tente iniciar."
             end
             if run.cancelled then status = "stopped" end
+            -- Uma resposta quebrada ainda pode ter concedido um alvo. Faz a
+            -- mesma leitura de resultado antes de qualquer tentativa de rollback.
+            if (status == "uncertain" or status == "error") and not run.hardStop
+                and run.done > 0 and not run.resultChecked and (controller.inFlight or 0) == 0 then
+                run.resultChecked = true
+                local checked, finalStatus, finalName = pcall(stableEquipped, run, run.beforeName, nil, false)
+                if checked and finalStatus == "found" then status, info = "found", finalName end
+                if run.cancelled then status = "stopped" end
+            end
             if status == "found" and not run.confirmedTarget then
                 status, info = "uncertain", "Indicacao de alvo sem confirmacao final. Nenhum sucesso foi anunciado."
             end
             record(mode.plural .. ": resultado " .. tostring(status) .. ", pedidos do lote " .. run.done .. ". " .. tostring(info or ""))
 
             if status == "found" then
+                state.unfinished = nil
                 state.resumeMode, state.resumeFlow, state.pendingBatch = "", nil, nil
                 state.paused = true
                 saveState()
@@ -1166,6 +1272,7 @@ local function startMode(mode, automatic)
                 notify("Diamond Store | Alvo obtido!", tostring(name), 6)
                 sendTargetToDiscord(run, name)
             elseif status == "already" then
+                state.unfinished = nil
                 state.resumeMode, state.resumeFlow, state.pendingBatch = "", nil, nil
                 state.paused = true
                 saveState()
@@ -1173,11 +1280,7 @@ local function startMode(mode, automatic)
             elseif status == "limit" or (status == "rejected" and run.done > 0) then
                 checkpoint(run, "rollback")
                 notify("Diamond Store | " .. mode.plural, "Rodada sem alvo. Tentando rollback e reconexao; sem esperar confirmacao de saldo.", 6)
-                local success, response = dataRollback(run)
-                if not run.cancelled then
-                    record("Rollback: " .. ((success and response ~= false) and "chamada concluida; devolucao nao verificada" or "chamada falhou ou foi recusada") .. ". Retomando sem aguardar saldo.")
-                    beginRejoin(run, "rollback")
-                end
+                if not run.cancelled then beginRejoin(run, "rollback") end
             elseif status == "resync" then
                 beginRejoin(run, "verify")
             elseif (status == "uncertain" or status == "error") and not run.hardStop then
@@ -1617,6 +1720,7 @@ configSection:AddButton({
     Name = "Parar tudo",
     Callback = function()
         pendingResumeCancelled = true
+        state.unfinished = nil
         controller.autoMode = nil
         controller.requestedMode = nil
         if activeRun then activeRun.cancelled = true end

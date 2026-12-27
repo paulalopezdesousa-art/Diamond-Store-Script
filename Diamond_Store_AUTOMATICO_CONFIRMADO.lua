@@ -1,4 +1,5 @@
--- DIAMOND STORE | ModernV2 original | Preparacao automatica e confirmacao final
+-- DIAMOND_STORE_ENGINE single-mode-v3
+-- DIAMOND STORE | Retomada continua; a leitura do saldo nao bloqueia novos giros.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
 -- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
 -- Testes locais usam uma simulacao do Roblox; nao comprovam reversao de giros.
@@ -18,6 +19,7 @@ local LocalPlayer = Players.LocalPlayer
 local STATE_FILE = "DiamondStore_AutoStyle_state.json"
 local DEFAULT_LIMIT = 10
 local RESULT_TIMEOUT = 10
+local SELF_URL = "https://raw.githubusercontent.com/paulalopezdesousa-art/Diamond-Store-Script/main/Diamond_Store_AUTOMATICO_CONFIRMADO.lua"
 local UI_STABLE_TIME = 0.6
 local NONE = "-- Nenhum --"
 local ready = false
@@ -67,6 +69,11 @@ local function same(a, b)
     return x ~= "" and x == norm(b)
 end
 
+local function usableName(value)
+    local key = norm(value)
+    return key ~= "" and key ~= "name" and key ~= "loading" and key ~= "locked" and key ~= "none"
+end
+
 local function defaults()
     return { target = "", targets = { "", "", "", "" }, pendingTargets = { "", "", "", "" }, spinType = "Normal", limit = DEFAULT_LIMIT, rarity = "" }
 end
@@ -79,6 +86,8 @@ state.ability = defaults()
 state.lastMode = "style"
 state.resumeMode = ""
 state.autoStart = true
+state.resumeFlow = nil
+state.paused = false
 
 local function loadMode(destination, source)
     if type(source) ~= "table" then return end
@@ -113,14 +122,54 @@ pcall(function()
     loadMode(state.ability, data.ability)
     if type(data.webhook) == "string" then state.webhook = trim(data.webhook) end
     if type(data.webhookEnabled) == "boolean" then state.webhookEnabled = data.webhookEnabled end
+    state.paused = data.paused == true
+    if type(data.resumeFlow) == "table" and (data.resumeFlow.mode == "style" or data.resumeFlow.mode == "ability") then
+        local flow = data.resumeFlow
+        if flow.reason == "rollback" or flow.reason == "verify" or flow.reason == "refund_failed" then
+            state.resumeFlow = {
+                mode = flow.mode, reason = flow.reason,
+                beforeName = type(flow.beforeName) == "string" and flow.beforeName or "",
+                slot = type(flow.slot) == "string" and flow.slot or nil,
+                batchDone = math.clamp(math.floor(tonumber(flow.batchDone) or 0), 0, 100),
+                pending = flow.pending == true,
+                recoveries = math.clamp(math.floor(tonumber(flow.recoveries) or 0), 0, 3),
+            }
+            if type(flow.config) == "table" then
+                state.resumeFlow.config = defaults()
+                loadMode(state.resumeFlow.config, flow.config)
+            end
+            for _, key in ipairs({ "baseline", "after" }) do
+                local resource = flow[key]
+                if type(resource) == "table" and (resource.kind == "lucky" or resource.kind == "normal" or resource.kind == "yen")
+                    and type(resource.amount) == "number" and resource.amount >= 0 and resource.amount < 1e12 then
+                    state.resumeFlow[key] = { kind = resource.kind, amount = resource.amount }
+                    if type(resource.yen) == "number" and resource.yen >= 0 and resource.yen < 1e12 then
+                        state.resumeFlow[key].yen = resource.yen
+                    end
+                end
+            end
+        end
+    end
     if type(data.autoStart) == "boolean" then state.autoStart = data.autoStart end
     if data.lastMode == "style" or data.lastMode == "ability" then state.lastMode = data.lastMode end
     if data.resumeMode == "style" or data.resumeMode == "ability" then state.resumeMode = data.resumeMode end
 end)
 
+-- Migra a pausa antiga causada exclusivamente pela verificacao de devolucao.
+if state.resumeFlow and state.resumeFlow.reason == "refund_failed" then
+    state.resumeFlow.reason = "rollback"
+    state.resumeMode = state.resumeFlow.mode
+    state.paused = false
+end
+
+if state.resumeFlow and state.resumeFlow.config and not state.paused then
+    loadMode(state.resumeFlow.mode == "ability" and state.ability or state, state.resumeFlow.config)
+end
+
 local function saveState()
-    if type(writefile) ~= "function" then return false end
-    return pcall(function() writefile(STATE_FILE, HttpService:JSONEncode(state)) end)
+    if type(writefile) ~= "function" or type(readfile) ~= "function" or type(isfile) ~= "function" then return false end
+    local ok, response = pcall(function() return writefile(STATE_FILE, HttpService:JSONEncode(state)) end)
+    return ok and response ~= false
 end
 
 local previous = sharedEnvironment.DiamondStoreController
@@ -133,13 +182,17 @@ if type(previous) == "table" then
     if type(previous.Destroy) == "function" then pcall(previous.Destroy, previous) end
 end
 
-function controller:IsBusy() return busy end
+function controller:IsBusy() return busy or self.rejoining == true or (self.inFlight or 0) > 0 end
 function controller:Stop()
     pendingResumeCancelled = true
     self.autoMode = nil
     self.requestedMode = nil
     if activeRun then activeRun.cancelled = true end
+    if self.rejoinRun then self.rejoinRun.cancelled = true end
+    self.rejoining = false
+    state.paused = true
     state.resumeMode = ""
+    state.resumeFlow = nil
     saveState()
 end
 function controller:Destroy()
@@ -239,7 +292,7 @@ local function getCurrent(mode)
     local label = top and top:FindFirstChild("DisplayName")
     if label and (label:IsA("TextLabel") or label:IsA("TextButton")) then
         local value = trim(label.Text)
-        if value ~= "" then return value end
+        if usableName(value) then return value end
     end
     return nil
 end
@@ -248,6 +301,7 @@ local function getEquipped(mode)
     local panel = panelFor(mode)
     local slots = panel and panel:FindFirstChild("LeftSidePanel")
     if not slots then return nil, nil end
+    local found, foundSlot
     for _, slot in ipairs(slots:GetChildren()) do
         local subheader = slot:FindFirstChild("Subheader")
         local title = slot:FindFirstChild("Title")
@@ -255,11 +309,76 @@ local function getEquipped(mode)
             and (title:IsA("TextLabel") or title:IsA("TextButton")) then
             local status = norm(subheader.Text)
             if status == "equipped" or status == "equipado" then
-                return trim(title.Text), slot.Name
+                if not usableName(title.Text) then return nil, nil end
+                if foundSlot then return nil, nil end
+                found, foundSlot = trim(title.Text), slot.Name
             end
         end
     end
-    return nil, nil
+    return found, foundSlot
+end
+
+local function textOf(object)
+    if object and (object:IsA("TextLabel") or object:IsA("TextButton")) then return trim(object.Text) end
+    return ""
+end
+
+local function amountIn(value)
+    local digits = tostring(value or ""):gsub("[,%.%s]", "")
+    if not digits:match("^%d+$") then return nil end
+    local amount = tonumber(digits)
+    return amount and amount < 1e12 and amount or nil
+end
+
+-- Preco ("1 Spin = 250") nao e quantidade de giros.
+local function readResource(mode, spinType, preferred)
+    local panel = panelFor(mode)
+    local bottom = panel and panel:FindFirstChild("BottomPanel")
+    if not bottom then return nil end
+    local yenButton = bottom:FindFirstChild("YenAmountButton")
+    local yen = amountIn(textOf(yenButton and yenButton:FindFirstChild("Amount")))
+    if spinType == "Lucky" then
+        local list = bottom:FindFirstChild("LuckyList")
+        local button = list and list:FindFirstChild("LuckySpinBtn")
+        if not button then return nil end
+        for _, object in ipairs({ button, button:FindFirstChild("Text") or button, button:FindFirstChild("Title") or button }) do
+            local value = textOf(object):lower():match("lucky%s+spins%s*[-:]?%s*(%d[%d,%.%s]*)")
+            local amount = value and amountIn(value)
+            if amount then return { kind = "lucky", amount = amount } end
+        end
+        return nil
+    end
+    local text = textOf(bottom:FindFirstChild("SpinsLeft")):lower()
+    local value = text:match("spins%s+left%s*[-:]?%s*(%d[%d,%.%s]*)")
+    local normal = value and amountIn(value)
+    if normal == nil and text:match("1%s+spin%s*=") then normal = 0 end
+    if preferred == "yen" or (preferred ~= "normal" and (not normal or normal == 0) and yen) then
+        return yen and { kind = "yen", amount = yen } or nil
+    end
+    if normal then return { kind = "normal", amount = normal, yen = yen } end
+    return yen and { kind = "yen", amount = yen } or nil
+end
+
+local function resourceSpent(before, after)
+    return before and after and before.kind == after.kind
+        and (after.amount < before.amount or (before.yen and after.yen and after.yen < before.yen))
+end
+
+local function resourceRestored(before, after)
+    return before and after and before.kind == after.kind and after.amount >= before.amount
+        and (not before.yen or (after.yen and after.yen >= before.yen))
+end
+
+local function checkpoint(run, reason)
+    state.resumeMode = run.mode.key
+    state.resumeFlow = {
+        mode = run.mode.key, reason = reason, beforeName = run.beforeName or "", slot = run.slot,
+        batchDone = run.done, pending = run.unconfirmed == true, recoveries = run.recoveries or 0,
+        baseline = run.baseline,
+        after = readResource(run.mode, run.spinType, run.baseline and run.baseline.kind),
+        config = { targets = run.targets, spinType = run.spinType, limit = run.limit, rarity = run.rarity },
+    }
+    return saveState()
 end
 
 -- Le apenas o catalogo de probabilidades, nunca slots, anuncios ou modulos.
@@ -269,8 +388,9 @@ local function getCatalog(mode)
     local panel = panelFor(mode)
     local rarities = panel and panel:FindFirstChild("RaritiesPanel")
     if not rarities then return catalog end
-    local branch = rarities:FindFirstChild(mode.settings.spinType == "Lucky" and "Lucky" or "Normal")
-    local root = branch or rarities:FindFirstChild("Groups") or rarities
+    -- Reconhecimento inclui os dois tipos: um comum equipado pode nao existir no Lucky.
+    -- Apenas a disponibilidade de selecao e filtrada pelo tipo escolhido.
+    local root = rarities:FindFirstChild("Groups") or rarities
     local allowed = { secret = "Secret", secrets = "Secret", secreto = "Secret", secretos = "Secret", ultra = "Ultra", evo = "Evo" }
     local function tierFromNode(node)
         local key = norm(node.Name):gsub("dropdown$", ""):gsub("group$", "")
@@ -288,16 +408,19 @@ local function getCatalog(mode)
             local name = trim((object.Text:gsub("<[^>]+>", "")))
             local container = object.Parent
             local internal = container and container.Name or ""
-            local tier
+            local tier, profile
             local ancestor = container and container.Parent
             while ancestor and ancestor ~= rarities do
-                tier = tierFromNode(ancestor)
-                if tier then break end
+                tier = tier or tierFromNode(ancestor)
+                if ancestor.Name == "Normal" or ancestor.Name == "Lucky" then profile = ancestor.Name end
                 ancestor = ancestor.Parent
             end
-            if name ~= "" and norm(name) ~= "name" and norm(internal) ~= "template" then
+            if usableName(name) and norm(internal) ~= "template" then
                 local fallback = container and container.Parent
-                local entry = { name = name, id = internal, rarity = tier or (fallback and fallback.Name or ""), selectable = tier ~= nil }
+                local active = profile == nil or profile == mode.settings.spinType
+                local entry = catalog[norm(internal)] or { name = name, id = internal, rarity = tier or (fallback and fallback.Name or ""), selectable = false }
+                entry.selectable = entry.selectable or (tier ~= nil and active)
+                if active then entry.name = name; entry.rarity = tier or entry.rarity end
                 catalog[norm(name)] = entry
                 if internal ~= "" then catalog[norm(internal)] = entry end
             end
@@ -357,16 +480,24 @@ local function getRemote(serviceName, remoteName, timeout, isEvent)
 end
 
 local function dataRollback(run)
-    return pcall(function()
-        local remote = getRemote("SettingsService", "UpdateKeybind", 5)
-        if not remote or (run and run.cancelled) then return false end
-        if run and getCurrent(run.mode) and targetMatches(run, getCurrent(run.mode)) then return false end
-        if run then
-            local equipped = getEquipped(run.mode)
-            if equipped and targetMatches(run, equipped) then return false end
-        end
-        return remote:InvokeServer("MouseButton1", true, "Spike\xE2\x80\x8B\x8F")
+    local remote = getRemote("SettingsService", "UpdateKeybind", 5)
+    if not remote or (run and run.cancelled) then return false, false end
+    if run and getCurrent(run.mode) and targetMatches(run, getCurrent(run.mode)) then return false, false end
+    if run then
+        local equipped = getEquipped(run.mode)
+        if equipped and targetMatches(run, equipped) then return false, false end
+    end
+    local reply
+    controller.inFlight = (controller.inFlight or 0) + 1
+    task.spawn(function()
+        local response = table.pack(pcall(function() return remote:InvokeServer("MouseButton1", true, "Spike\xE2\x80\x8B\x8F") end))
+        controller.inFlight = math.max(0, (controller.inFlight or 0) - 1)
+        if controller.alive and not (run and run.cancelled) then reply = response end
     end)
+    local deadline = os.clock() + 8
+    while not reply and controller.alive and not (run and run.cancelled) and os.clock() < deadline do RunService.Heartbeat:Wait() end
+    if not reply then return false, false end
+    return reply[1], reply[2]
 end
 
 local function getRequestFunction()
@@ -481,7 +612,9 @@ local function stableEquipped(run, before, hint, initial)
         if run.cancelled or not controller.alive then return "stopped" end
         local current = getCurrent(run.mode)
         local equipped, slot = getEquipped(run.mode)
+        if not initial and (targetMatches(run, current) or targetMatches(run, equipped)) then run.suspectedTarget = true end
         if run.slot and slot and run.slot ~= slot then
+            run.hardStop = true
             return "error", "O slot equipado mudou. Giros parados para preservar a conta."
         end
         run.slot = run.slot or slot
@@ -491,17 +624,23 @@ local function stableEquipped(run, before, hint, initial)
             if eventName then hint = eventName end
         end
         local coherent = current and equipped and slot and sameResult(run, current, equipped)
-            and run.catalog[norm(equipped)] ~= nil
         if coherent then
             local changed = before and not sameResult(run, equipped, before)
-            local repeatConfirmed = hint and sameResult(run, hint, equipped) and not run.suspectedTarget
+            local spent = not initial and resourceSpent(run.requestResource,
+                readResource(run.mode, run.spinType, run.requestResource and run.requestResource.kind))
+            -- Sem nome no retorno/evento, espera o prazo de leitura para nao ultrapassar uma entrega atrasada.
+            local repeatFromBalance = spent and os.clock() - (run.resultAt or os.clock()) >= RESULT_TIMEOUT - UI_STABLE_TIME - 0.2
+            local repeatConfirmed = not run.suspectedTarget
+                and ((hint and sameResult(run, hint, equipped)) or (not hint and repeatFromBalance))
             local canConfirm = initial or changed or repeatConfirmed
             if not initial and targetMatches(run, equipped) and hint and not sameResult(run, hint, equipped) then
                 canConfirm = false -- fontes em conflito: para de pedir giros, sem anunciar um premio
             end
             if canConfirm then
                 if not sameResult(run, candidate, equipped) then candidate, since = equipped, os.clock() end
-                if os.clock() - since >= UI_STABLE_TIME then
+                local stability = initial and run.flow and run.flow.reason == "verify" and run.flow.pending
+                    and not targetMatches(run, equipped) and 1.5 or UI_STABLE_TIME
+                if os.clock() - since >= stability then
                     local entry = run.catalog[norm(equipped)]
                     local name = entry and entry.name or equipped
                     if initial then return "initial", name end
@@ -515,19 +654,72 @@ local function stableEquipped(run, before, hint, initial)
         else candidate, since = nil, nil end
         if os.clock() >= deadline then
             record(run.mode.plural .. ": sem consenso final entre tela e slot; nenhum sucesso foi anunciado.")
-            return "uncertain", "Resultado nao confirmado na tela e no slot equipado. Parei sem novo giro nem rollback. Confira o jogo."
+            return "uncertain", "Resultado ainda sem consenso entre tela e slot. Vou reconectar para atualizar a leitura sem sobrescrever um possivel alvo."
         end
         RunService.Heartbeat:Wait()
     end
 end
 
+local function invokeRoll(run, remote)
+    local reply, completed
+    controller.inFlight = (controller.inFlight or 0) + 1
+    task.spawn(function()
+        local response = table.pack(pcall(function() return remote:InvokeServer(run.spinType == "Lucky") end))
+        controller.inFlight = math.max(0, (controller.inFlight or 0) - 1)
+        if not run.cancelled and controller.alive then reply, completed = response, true end
+    end)
+    local deadline = os.clock() + 12
+    while not completed and not run.cancelled and controller.alive and os.clock() < deadline do
+        RunService.Heartbeat:Wait()
+    end
+    if run.cancelled or not controller.alive then return nil, "stopped" end
+    if not completed then return nil, "uncertain" end
+    return reply
+end
+
+-- Apenas registra o saldo. Contador atrasado ou ausente nunca impede a retomada.
+local function observeRefund(run)
+    local actual = readResource(run.mode, run.spinType, run.baseline and run.baseline.kind)
+    if resourceRestored(run.baseline, actual) then
+        record(run.mode.plural .. ": saldo restaurado observado; retomando o lote.")
+    else
+        record(run.mode.plural .. ": devolucao nao confirmada pelo contador; retomando os pedidos automaticamente.")
+    end
+end
+
 local function runRolls(run)
-    local roll = getRemote(run.mode.service, "Roll", 8)
-    if not roll then return "error", run.mode.service .. "/Roll nao encontrado." end
     if run.cancelled then return "stopped" end
     local initialStatus, initialName = stableEquipped(run, nil, nil, true)
     if initialStatus ~= "initial" then return initialStatus, initialName end
-    if targetMatches(run, initialName) then return "already", initialName end
+    run.beforeName = initialName
+    if targetMatches(run, initialName) then
+        if run.flow and run.flow.reason == "verify" and run.flow.pending and run.flow.batchDone > 0
+            and not targetMatches(run, run.flow.beforeName) then
+            run.done = math.max(run.done, run.flow.batchDone)
+            run.confirmedTarget = initialName
+            return "found", initialName
+        end
+        return "already", initialName
+    end
+    if run.flow and (run.flow.reason == "rollback" or run.flow.reason == "refund_failed") then
+        observeRefund(run)
+        run.done, run.recoveries = 0, 0
+        run.baseline = readResource(run.mode, run.spinType)
+    end
+    run.baseline = run.baseline or readResource(run.mode, run.spinType)
+    if not run.baseline then
+        local deadline = os.clock() + 3
+        repeat
+            if run.cancelled then return "stopped" end
+            RunService.Heartbeat:Wait()
+            run.baseline = readResource(run.mode, run.spinType)
+        until run.baseline or os.clock() >= deadline
+    end
+    if not run.baseline then
+        record(run.mode.plural .. ": saldo indisponivel; a retomada continuara pelos resultados e respostas do servidor.")
+    end
+    local roll = getRemote(run.mode.service, "Roll", 8)
+    if not roll then return "error", run.mode.service .. "/Roll nao encontrado." end
     local event = getRemote(run.mode.service, "PlayRollCutscene", 0, true)
     if event then
         run.eventConnection = event.OnClientEvent:Connect(function(...)
@@ -538,8 +730,8 @@ local function runRolls(run)
             end
         end)
     end
-    local last = initialName
-    for index = 1, run.limit do
+    local last, rejectedRounds = initialName, 0
+    while run.done < run.limit do
         if run.cancelled then return "stopped" end
         run.pending = true
         run.eventResult = nil
@@ -549,25 +741,34 @@ local function runRolls(run)
         for attempt = 1, 4 do
             if run.cancelled then return "stopped" end
             local equipped, slot = getEquipped(run.mode)
-            if run.slot and slot and run.slot ~= slot then return "error", "O slot equipado mudou. Giros parados." end
+            if run.slot and slot and run.slot ~= slot then run.hardStop = true; return "error", "O slot equipado mudou. Giros parados." end
             -- Mudanca fora de um pedido confirmado: nao considera que foi um premio.
             if equipped and not sameResult(run, equipped, last) then
                 return "uncertain", "O resultado mudou fora do giro esperado. Parei sem anunciar sucesso; confira o slot."
             end
-            local waiting = true
-            task.delay(12, function()
-                if waiting and controller.alive then notify("Diamond Store", "Servidor ainda sem resposta ao giro; nenhum novo pedido sera enviado.", 8) end
-            end)
-            reply = table.pack(pcall(function() return roll:InvokeServer(run.spinType == "Lucky") end))
-            waiting = false
+            run.requestResource = readResource(run.mode, run.spinType, run.baseline and run.baseline.kind)
+            run.requestAt = os.clock()
+            run.unconfirmed = true
+            run.done = run.done + 1
+            checkpoint(run, "verify")
+            local callStatus
+            reply, callStatus = invokeRoll(run, roll)
             if run.cancelled then return "stopped" end
-            if not reply[1] then return "error", "Falha na chamada de giro. Confira o resultado no jogo antes de reiniciar." end
+            if not reply then return callStatus or "uncertain", "Servidor sem resposta ao giro; reconectando para verificar o resultado." end
+            if not reply[1] then return "uncertain", "Falha na resposta de giro; reconectando para verificar antes de gastar novamente." end
+            run.resultAt = os.clock()
             if reply[2] ~= false then break end
             record(run.mode.plural .. ": pedido recusado, tentativa " .. attempt .. ".")
             local _, possible = resultName(run, table.unpack(reply, 2, reply.n))
             if possible or run.suspectedTarget then
                 return "uncertain", "Pedido recusado com indicacao de alvo. Parei para conferir; nao anunciei que foi obtido."
             end
+            if resourceSpent(run.requestResource, readResource(run.mode, run.spinType, run.requestResource and run.requestResource.kind)) then
+                return "uncertain", "Saldo mudou apesar da resposta de recusa; verificando em outra conexao."
+            end
+            run.done = run.done - 1
+            run.unconfirmed = false
+            checkpoint(run, "verify")
             if not delays[attempt] then break end
             local untilTime = os.clock() + delays[attempt]
             repeat
@@ -579,23 +780,51 @@ local function runRolls(run)
                 RunService.Heartbeat:Wait()
             until os.clock() >= untilTime
         end
-        if reply[2] == false then return "rejected", "Servidor recusou o giro apos as tentativas. Confira saldo e bloqueio do slot." end
-        run.done = run.done + 1
-        local hint, possible = resultName(run, table.unpack(reply, 2, reply.n))
-        if possible then run.suspectedTarget = true end
-        record(run.mode.plural .. ": pedido " .. run.done .. "/" .. run.limit .. "; aguardando confirmacao no slot e na tela.")
-        local status, name = stableEquipped(run, last, hint, false)
-        run.pending = false
-        if status ~= "confirmed" then return status, name end
-        last = name
+        if reply[2] == false then
+            if run.done > 0 then return "rejected", "Servidor recusou novos giros; reconectando para retomar outro lote." end
+            rejectedRounds = rejectedRounds + 1
+            if rejectedRounds >= 3 then return "resync", "Servidor ainda recusa o giro; atualizando a conexao automaticamente." end
+            local delay = math.min(10, 2 ^ rejectedRounds)
+            notify("Diamond Store", "Servidor recusou o giro. Tentando novamente automaticamente em " .. delay .. "s.", 5)
+            local deadline = os.clock() + delay
+            repeat
+                if run.cancelled or not controller.alive then return "stopped" end
+                local now, nowSlot = getEquipped(run.mode)
+                if (run.slot and nowSlot and run.slot ~= nowSlot) or (now and not sameResult(run, now, last)) then
+                    return "uncertain", "O slot mudou durante a espera; verificando antes do proximo pedido."
+                end
+                RunService.Heartbeat:Wait()
+            until os.clock() >= deadline
+        else
+            rejectedRounds = 0
+            local hint, possible = resultName(run, table.unpack(reply, 2, reply.n))
+            if possible then run.suspectedTarget = true end
+            record(run.mode.plural .. ": pedido " .. run.done .. "/" .. run.limit .. "; aguardando confirmacao no slot e na tela.")
+            local status, name = stableEquipped(run, last, hint, false)
+            run.pending = false
+            if status ~= "confirmed" then return status, name end
+            last = name
+            run.beforeName = name
+            run.unconfirmed = false
+            run.recoveries = 0
+            checkpoint(run, "verify")
+        end
     end
     return "limit", run.done
 end
 
 local function stopMode(mode, reset)
+    local working = activeRun or (controller.rejoining and controller.rejoinRun)
+    if working and working.mode ~= mode then
+        notify("Diamond Store", "A operacao ativa esta em " .. working.mode.plural .. ". Use Parar tudo para interrompe-la.")
+        return
+    end
     if not ready or controller.preparing then pendingResumeCancelled = true end
     controller.autoMode = nil
     controller.requestedMode = nil
+    if controller.rejoinRun and controller.rejoinRun.mode == mode then controller.rejoinRun.cancelled = true; controller.rejoining = false end
+    if state.resumeFlow and state.resumeFlow.mode == mode.key then state.resumeFlow = nil end
+    state.paused = true
     if activeRun and activeRun.mode == mode then activeRun.cancelled = true end
     if state.resumeMode == mode.key then state.resumeMode = "" end
     if reset then
@@ -686,7 +915,7 @@ local function prepareGamePanel(mode, needOpen)
     local panel = panelFor(mode)
     if catalogCount(mode) > 0 and (not needOpen or (panel and panel.Visible == true)) then return true end
     if busy and (not activeRun or activeRun.mode ~= mode) then return false end
-    if not controller.alive or pendingResumeCancelled then return false end
+    if not controller.alive or pendingResumeCancelled or controller.rejoining then return false end
     -- Volta ao lobby pelo botao real caso outra tela esteja aberta.
     for _, key in ipairs({ "style", "ability" }) do
         local other = modes[key]
@@ -727,14 +956,87 @@ local function prepareGamePanel(mode, needOpen)
     return false
 end
 
-local function startMode(mode)
+local function queueResume()
+    local queue = Environment.queue_on_teleport or sharedEnvironment.queue_on_teleport
+        or Environment.queueonteleport or sharedEnvironment.queueonteleport
+    if type(queue) ~= "function" then
+        local api = Environment.syn or sharedEnvironment.syn
+        if type(api) == "table" then queue = api.queue_on_teleport end
+    end
+    if type(queue) ~= "function" then
+        record("Retomada: executor sem queue_on_teleport; o arquivo precisa estar no AutoExec.")
+        return false
+    end
+    local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. SELF_URL .. '"); '
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v3",1,true),'
+        .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
+        .. 'local f,e=loadstring(s); assert(f,e); f() end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
+    local ok, response = pcall(queue, loader)
+    ok = ok and response ~= false
+    record(ok and "Retomada automatica registrada para a proxima conexao." or "Executor recusou o registro da retomada; usando AutoExec se configurado.")
+    return ok
+end
+
+local function pauseRun(message)
+    state.paused = true
+    state.resumeMode = ""
+    controller.autoMode, controller.requestedMode = nil, nil
+    saveState()
+    notify("Diamond Store", message, 9)
+end
+
+local function beginRejoin(run, reason)
+    if run.cancelled or not controller.alive then return false end
+    if reason == "verify" then
+        run.recoveries = math.min((run.recoveries or 0) + 1, 3)
+    end
+    if not checkpoint(run, reason) then
+        pauseRun("O executor nao salvou a retomada. Giros parados; confira as funcoes de arquivo do executor.")
+        return false
+    end
+    controller.rejoining = true
+    controller.rejoinRun = run
+    controller.autoMode, controller.requestedMode, controller.catalogRequested = nil, nil, nil
+    local queued = queueResume()
+    notify("Diamond Store", (reason == "verify" and "Atualizando a leitura em outra conexao. " or "Reconectando para retomar os giros. ")
+        .. (queued and "A retomada foi agendada." or "A retomada depende do script no AutoExec do executor."), 8)
+
+    local attempts, retryPending = 0, false
+    local attemptTeleport
+    local function failed(message)
+        if not controller.rejoining or run.cancelled or not controller.alive or retryPending then return end
+        record("Reconexao: tentativa " .. attempts .. " falhou. " .. tostring(message or ""))
+        if attempts == 3 then notify("Diamond Store", "Reconexao ainda indisponivel; novas tentativas serao feitas automaticamente.", 8) end
+        retryPending = true
+        task.delay(math.min(30, 1.5 * attempts), function()
+            retryPending = false
+            if controller.rejoining and not run.cancelled and controller.alive then attemptTeleport() end
+        end)
+    end
+    if TeleportService.TeleportInitFailed then
+        local connection = TeleportService.TeleportInitFailed:Connect(function(player, _, message, placeId)
+            if player == LocalPlayer and (not placeId or placeId == game.PlaceId) then failed(message) end
+        end)
+        table.insert(controller.connections, connection)
+    end
+    attemptTeleport = function()
+        if not controller.rejoining or run.cancelled or not controller.alive then return end
+        attempts = attempts + 1
+        local ok, err = pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+        if not ok then failed(err) end
+    end
+    task.delay(reason == "verify" and math.min(15, 2 ^ (run.recoveries or 1)) or 0.2, attemptTeleport)
+    return true
+end
+
+local function startMode(mode, automatic)
     if not ready or not controller.alive then return end
     if controller.preparing then
         controller.requestedMode = mode.key
-        notify("Diamond Store", "Preparando as telas do jogo automaticamente. Vou iniciar esta aba quando os dados estiverem prontos.", 6)
+        notify("Diamond Store", "Preparando a aba escolhida. Vou iniciar quando os dados estiverem prontos.", 6)
         return
     end
-    if busy then
+    if busy or controller.rejoining or (controller.inFlight or 0) > 0 then
         notify("Diamond Store", "Ja existe uma operacao em andamento. Pare e aguarde a conclusao antes de iniciar outra aba.")
         return
     end
@@ -770,10 +1072,19 @@ local function startMode(mode)
     local run = {
         mode = mode, targets = selected, targetSet = targetSet, target = table.concat(selected, " ou "),
         spinType = settings.spinType, limit = settings.limit, done = 0,
+        flow = automatic and state.resumeFlow and state.resumeFlow.mode == mode.key and state.resumeFlow or nil,
         rarity = settings.rarity,
         catalog = catalog, cancelled = false,
     }
+    if run.flow then
+        run.done = run.flow.reason == "verify" and run.flow.batchDone or 0
+        run.slot = run.flow.slot
+        run.baseline = run.flow.baseline
+        run.recoveries = run.flow.recoveries
+    end
     -- Alvo, tipo e limite ficam fixos durante a rodada; mudancas valem na proxima.
+    state.paused = false
+    if not automatic then state.resumeFlow = nil; state.resumeMode = "" end
     busy = true
     activeRun = run
     state.lastMode = mode.key
@@ -798,42 +1109,41 @@ local function startMode(mode)
             if status == "found" and not run.confirmedTarget then
                 status, info = "uncertain", "Indicacao de alvo sem confirmacao final. Nenhum sucesso foi anunciado."
             end
-            record(mode.plural .. ": parada " .. tostring(status) .. ", pedidos aceitos " .. run.done .. ". " .. tostring(info or ""))
+            record(mode.plural .. ": resultado " .. tostring(status) .. ", pedidos do lote " .. run.done .. ". " .. tostring(info or ""))
 
             if status == "found" then
+                state.resumeMode, state.resumeFlow = "", nil
+                state.paused = true
+                saveState()
                 local entry = run.catalog[norm(info)]
                 local name = entry and entry.name or info
                 notify("Diamond Store | Alvo obtido!", tostring(name), 6)
                 sendTargetToDiscord(run, name)
             elseif status == "already" then
+                state.resumeMode, state.resumeFlow = "", nil
+                state.paused = true
+                saveState()
                 notify("Diamond Store", "O alvo ja estava equipado. Nenhum giro ou webhook enviado.", 5)
             elseif status == "limit" or (status == "rejected" and run.done > 0) then
-                notify("Diamond Store | " .. mode.plural,
-                    "Fez " .. run.done .. " giros. Tentando rollback; devolucao nao confirmada.", 5)
-
-                local success, response = dataRollback(run)
-                if not run.cancelled then
-                    if success and response ~= false then
-                        state.resumeMode = mode.key
-                        local saved = saveState()
-                        notify("Diamond Store", saved
-                            and "Chamada concluida. Reconectando; reexecute o script para retomar esta aba."
-                            or "Reconectando. Salvamento indisponivel: configure o alvo novamente ao entrar.", 6)
-                        task.wait(0.2)
-                        if not run.cancelled then
-                            local teleported = pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
-                            if not teleported then
-                                state.resumeMode = ""
-                                saveState()
-                                notify("Diamond Store", "Falha ao reconectar. Giros parados.")
-                            end
+                if not checkpoint(run, "rollback") then
+                    pauseRun("Nao consegui salvar a retomada. Nenhuma reconexao foi iniciada.")
+                else
+                    notify("Diamond Store | " .. mode.plural, "Lote sem alvo. Tentando rollback e reconexao; os pedidos serao retomados automaticamente.", 6)
+                    local success, response = dataRollback(run)
+                    if not run.cancelled then
+                        if success and response ~= false then beginRejoin(run, "rollback")
+                        else
+                            record("Rollback sem confirmacao; reconectando para tentar retomar mesmo assim.")
+                            beginRejoin(run, "rollback")
                         end
-                    else
-                        notify("Diamond Store | Rollback", "A chamada falhou ou foi recusada. Giros parados.")
                     end
                 end
+            elseif status == "refund_failed" or status == "resync" then
+                beginRejoin(run, "verify")
+            elseif (status == "uncertain" or status == "error") and not run.hardStop then
+                beginRejoin(run, "verify")
             elseif status ~= "stopped" then
-                notify("Diamond Store | " .. mode.plural, tostring(info or "Operacao interrompida."), 7)
+                pauseRun(tostring(info or "Operacao interrompida."))
             end
         end)
         run.pending = false
@@ -844,6 +1154,8 @@ local function startMode(mode)
         end
         if run.cancelled or not taskOk then
             state.resumeMode = ""
+            state.resumeFlow = nil
+            state.paused = true
             saveState()
         end
         activeRun = nil
@@ -853,6 +1165,13 @@ end
 
 local function buildModeTab(mode)
     local tab = Window:AddTab({ Name = mode.plural, Icon = "crosshairs", Type = "Double" })
+    if tab.Signal and type(tab.Signal.Connect) == "function" then
+        table.insert(controller.connections, tab.Signal:Connect(function(selected)
+            if selected and ready and not busy and not controller.rejoining then
+                controller.catalogRequested = mode.key
+            end
+        end))
+    end
     local section = tab:AddSection({ Name = "DIAMOND STORE | " .. mode.plural:upper(), Position = "Center" })
     local settings = mode.settings
     mode.pendingTargets = {}
@@ -963,7 +1282,10 @@ local function buildModeTab(mode)
         table.insert(controller.dropdowns, control)
         if control.OpenSignal and type(control.OpenSignal.Connect) == "function" then
             table.insert(controller.connections, control.OpenSignal:Connect(function(open)
-                if open and controller.alive then refreshCatalog(false) end
+                if open and controller.alive then
+                    local count = refreshCatalog(false)
+                    if count == 0 and not busy and not controller.rejoining then controller.catalogRequested = mode.key end
+                end
             end))
         end
     end
@@ -971,10 +1293,11 @@ local function buildModeTab(mode)
         Name = "Atualizar lista (Secret / Ultra / Evo)",
         Callback = function()
             local count = refreshCatalog(true)
+            if count == 0 and not busy and not controller.rejoining then controller.catalogRequested = mode.key end
             record(mode.plural .. ": " .. count .. " opcoes atualizadas nos quatro seletores.")
             notify("Diamond Store | " .. mode.plural, count > 0
                 and (count .. " opcoes carregadas. Clique em um dos quatro campos Alvo.")
-                or ("Abra a tela de " .. mode.plural .. " no jogo e atualize novamente. Nenhum alvo foi selecionado automaticamente."), 8)
+                or ("Preparacao da aba solicitada; a lista sera preenchida assim que o jogo carregar os nomes."), 8)
         end,
     })
     mode.spinControl = section:AddDropdown({
@@ -1027,7 +1350,7 @@ local function buildModeTab(mode)
     section:AddButton({
         Name = "Executar rollback manual",
         Callback = function()
-            if not ready or not controller.alive or busy then
+            if not ready or not controller.alive or busy or controller.rejoining or (controller.inFlight or 0) > 0 then
                 notify("Diamond Store", "Aguarde a operacao atual terminar.")
                 return
             end
@@ -1110,6 +1433,7 @@ configSection:AddToggle({
     Callback = function(value)
         if not ready then return end
         state.autoStart = value == true
+        if state.autoStart then state.paused = false end
         if not state.autoStart then
             controller.autoMode = nil
             controller.requestedMode = nil
@@ -1131,7 +1455,11 @@ configSection:AddButton({
         controller.autoMode = nil
         controller.requestedMode = nil
         if activeRun then activeRun.cancelled = true end
+        if controller.rejoinRun then controller.rejoinRun.cancelled = true end
         state.resumeMode = ""
+        state.resumeFlow = nil
+        state.paused = true
+        controller.rejoining = false
         saveState()
         notify("Diamond Store", "Parada solicitada. Nenhum novo giro sera enviado.")
     end,
@@ -1143,12 +1471,11 @@ configSection:AddButton({
             "Giros sequenciais, sem esperar a animacao quando o resultado e confirmado. "
             .. "Para em qualquer um dos ate 4 alvos Secret, Ultra ou Evo selecionados; campos vazios sao ignorados. "
             .. "Nao troque o slot durante os giros. Rollback nao garante devolucao. "
-            .. "Depois de reconectar, reexecute o script para retomar a aba salva.", 12)
+            .. "A retomada usa queue_on_teleport do executor ou AutoExec. A leitura do saldo e apenas informativa; a retomada nao depende dela.", 12)
     end,
 })
 
 local resume = state.resumeMode
-state.resumeMode = ""
 local hadSavedSelection = {}
 for _, key in ipairs({ "style", "ability" }) do
     local mode = modes[key]
@@ -1156,63 +1483,63 @@ for _, key in ipairs({ "style", "ability" }) do
         if mode.settings.targets[i] ~= "" or (mode.pendingTargets[i] and mode.pendingTargets[i] ~= "") then hadSavedSelection[key] = true end
     end
 end
-if state.autoStart then
+if state.autoStart and not state.paused then
     controller.autoMode = modes[resume] and resume or (hadSavedSelection[state.lastMode] and state.lastMode or nil)
 end
 saveState()
 
 local function maybeAutoStart()
-    if not ready or not controller.alive or controller.preparing or busy or pendingResumeCancelled then return end
+    if not ready or not controller.alive or controller.preparing or busy or controller.rejoining or pendingResumeCancelled then return end
     local wanted = controller.requestedMode or controller.autoMode
     local mode = modes[wanted]
     if mode then
         mode.refreshCatalog(false)
         if selectedText(mode.settings) ~= "nenhum" then
+            local automatic = controller.requestedMode == nil
             controller.requestedMode, controller.autoMode = nil, nil
-            record(mode.plural .. ": iniciando a ultima aba salva automaticamente.")
-            startMode(mode)
+            record(mode.plural .. ": iniciando a aba escolhida; retomada=" .. tostring(automatic) .. ".")
+            startMode(mode, automatic)
         end
     end
 end
 
-local function bootstrapCatalogs()
-    if controller.preparing or busy or not controller.alive or pendingResumeCancelled then return end
+local function prepareActiveCatalog()
+    if controller.preparing or busy or controller.rejoining or not controller.alive or pendingResumeCancelled then return end
+    local key = controller.requestedMode or controller.autoMode or controller.catalogRequested
+        or (not controller.initialPrepared and state.lastMode or nil)
+    local mode = modes[key]
+    if not mode then maybeAutoStart(); return end
     controller.preparing = true
     local ok, err = pcall(function()
-        for _, key in ipairs({ "style", "ability" }) do
-            if not controller.alive or pendingResumeCancelled then break end
-            local mode = modes[key]
-            prepareGamePanel(mode, false)
-            mode.refreshCatalog(false)
-        end
+        prepareGamePanel(mode, false)
+        mode.refreshCatalog(false)
     end)
     controller.preparing = false
-    if not ok then record("Falha na preparacao automatica: " .. tostring(err)) end
+    controller.initialPrepared = true
+    if catalogCount(mode) > 0 and controller.catalogRequested == key then controller.catalogRequested = nil end
+    if not ok then record("Falha na preparacao da aba " .. key .. ": " .. tostring(err)) end
     maybeAutoStart()
 end
 
 local catalogElapsed, lastPreparation = 0, -100
 local refreshSignal = RunService.Heartbeat:Connect(function(dt)
-    if not controller.alive then return end
+    if not controller.alive or controller.rejoining then return end
     catalogElapsed = catalogElapsed + (tonumber(dt) or 0)
     if catalogElapsed < 1 then return end
     catalogElapsed = 0
-    local missing = false
     for _, key in ipairs({ "style", "ability" }) do
         local mode = modes[key]
         local ok, count = pcall(mode.refreshCatalog, false)
         if not ok and not mode.refreshError then
             mode.refreshError = true
             record(mode.plural .. ": " .. tostring(count))
-        elseif ok then
-            mode.refreshError = false
-            if count == 0 then missing = true end
-        end
+        elseif ok then mode.refreshError = false end
     end
-    if ready and missing and not busy and not controller.preparing and not pendingResumeCancelled
+    local wanted = controller.requestedMode or controller.autoMode or controller.catalogRequested
+    if ready and modes[wanted] and not busy and not controller.preparing and not pendingResumeCancelled
         and os.clock() - lastPreparation >= 5 then
         lastPreparation = os.clock()
-        task.spawn(bootstrapCatalogs)
+        task.spawn(prepareActiveCatalog)
     end
     maybeAutoStart()
 end)
@@ -1222,6 +1549,6 @@ task.delay(2, function()
     if not controller.alive then return end
     ready = true
     lastPreparation = os.clock()
-    bootstrapCatalogs()
-    notify("Diamond Store", "Catalogos atualizados automaticamente. Escolha ate quatro alvos; com alvos salvos, a ultima aba pode iniciar sozinha conforme a opcao em Configuracoes.", 9)
+    prepareActiveCatalog()
+    notify("Diamond Store", "Lista da aba escolhida atualizada automaticamente. Escolha ate quatro alvos. A outra tela so sera preparada quando voce a escolher.", 9)
 end)

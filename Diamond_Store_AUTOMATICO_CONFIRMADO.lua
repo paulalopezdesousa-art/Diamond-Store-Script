@@ -1,8 +1,8 @@
--- DIAMOND_STORE_ENGINE single-mode-v10
--- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v9; DIAMOND_STORE_ENGINE single-mode-v8; DIAMOND_STORE_ENGINE single-mode-v7; DIAMOND_STORE_ENGINE single-mode-v6; DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
+-- DIAMOND_STORE_ENGINE single-mode-v11
+-- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v10; DIAMOND_STORE_ENGINE single-mode-v9; DIAMOND_STORE_ENGINE single-mode-v8; DIAMOND_STORE_ENGINE single-mode-v7; DIAMOND_STORE_ENGINE single-mode-v6; DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
 -- DIAMOND STORE | Sem espera por devolucao ou lote pendente; parada no alvo preservada.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
--- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
+-- Auto Spin / Configs; quatro alvos por tipo; quantidade 1-100; catalogo atualizavel sem recriar o painel.
 -- Testes locais usam uma simulacao do Roblox; nao comprovam reversao de giros.
 -- Giros de habilidade confirmados pelo usuario: Roll(false) / Roll(true).
 -- Rollback herdado do original: chamada aceita NAO comprova devolucao de giros.
@@ -19,6 +19,8 @@ local LocalPlayer = Players.LocalPlayer
 
 local LEGACY_STATE_FILE = "DiamondStore_AutoStyle_state.json"
 local STATE_FILE = "DiamondStore_AutoStyle_state_" .. tostring(LocalPlayer.UserId) .. "_" .. tostring(game.PlaceId) .. ".json"
+local PROFILE_FILE = "DiamondStore_Profiles_" .. tostring(LocalPlayer.UserId) .. "_" .. tostring(game.PlaceId) .. ".json"
+local CURRENT_SLOT = "Atual (equipado)"
 local DEFAULT_LIMIT = 10
 local RESULT_TIMEOUT = 10
 local SELF_URL = "https://raw.githubusercontent.com/paulalopezdesousa-art/Diamond-Store-Script/main/Diamond_Store_AUTOMATICO_CONFIRMADO.lua"
@@ -45,7 +47,7 @@ if type(Environment.getgenv) == "function" then
 end
 local logFile = "DiamondStore_diagnostico_" .. tostring(LocalPlayer.UserId) .. ".txt"
 local diagnostics = {}
-local controller = { version = "single-mode-v10", alive = true, loading = true, connections = {}, dropdowns = {} }
+local controller = { version = "single-mode-v11", alive = true, loading = true, connections = {}, dropdowns = {} }
 
 local logDirty, logScheduled = false, false
 local function flushDiagnostics()
@@ -99,7 +101,7 @@ local function usableName(value)
 end
 
 local function defaults()
-    return { target = "", targets = { "", "", "", "" }, pendingTargets = { "", "", "", "" }, spinType = "Normal", limit = DEFAULT_LIMIT, rarity = "" }
+    return { target = "", targets = { "", "", "", "" }, pendingTargets = { "", "", "", "" }, spinType = "Normal", limit = DEFAULT_LIMIT, rarity = "", slot = "", enabled = false }
 end
 
 -- Campos antigos de estilo e webhook continuam compativeis.
@@ -109,12 +111,14 @@ state.webhookEnabled = false
 state.ability = defaults()
 state.lastMode = "style"
 state.resumeMode = ""
-state.autoStart = true
+state.autoStart = false
+state.openUI = "RightShift"
+state.stopGeneration = 0
+state.resumeVersion = ""
 state.resumeFlow = nil
 state.paused = false
 state.pendingBatch = nil
 state.unfinished = nil
-local resumeCancelled = false
 state.userId = LocalPlayer.UserId
 state.placeId = game.PlaceId
 
@@ -141,6 +145,8 @@ local function loadMode(destination, source)
         destination.limit = math.clamp(math.floor(limit), 1, 100)
     end
     if type(source.rarity) == "string" then destination.rarity = trim(source.rarity) end
+    if source.slot == "" or (type(source.slot) == "string" and source.slot:match("^Slot[1-9]%d*$") and #source.slot <= 7) then destination.slot = source.slot end
+    destination.enabled = source.enabled == true
 end
 
 local function loadUnfinished(value)
@@ -166,7 +172,9 @@ pcall(function()
     if sameAccount then
         local legacyPending = type(data.pendingBatch) == "table" or type(data.resumeFlow) == "table"
         state.paused = not legacyPending and data.paused == true
-        resumeCancelled = state.paused or data.autoStart == false
+        state.stopGeneration = math.max(0, math.floor(tonumber(data.stopGeneration) or 0))
+        state.resumeVersion = type(data.resumeVersion) == "string" and data.resumeVersion or ""
+        if type(data.openUI) == "string" then state.openUI = data.openUI end
         state.unfinished = loadUnfinished(data.unfinished)
         if legacyPending then record("Pendencia antiga ignorada: giros sem espera pela devolucao do saldo.") end
     end
@@ -176,17 +184,106 @@ pcall(function()
         and (data.resumeMode == "style" or data.resumeMode == "ability") then state.resumeMode = data.resumeMode end
 end)
 
--- Retomada leva apenas preferencias; nao carrega dividas, saldos ou contadores antigos.
-if not resumeCancelled and type(suppliedResume) == "table" and suppliedResume.userId == LocalPlayer.UserId
-    and suppliedResume.placeId == game.PlaceId
-    and (suppliedResume.mode == "style" or suppliedResume.mode == "ability") then
+-- Configuracoes nomeadas ficam separadas do diario de uma rodada em andamento.
+local function copyTable(value)
+    if type(value) ~= "table" then return value end
+    local result = {}
+    for key, item in pairs(value) do result[key] = copyTable(item) end
+    return result
+end
+
+local function openKey(value)
+    local name = type(value) == "string" and value:gsub("^Enum%.KeyCode%.", "") or "RightShift"
+    local ok, key = pcall(function() return Enum.KeyCode[name] end)
+    return ok and key and name ~= "Unknown" and name or "RightShift"
+end
+
+local function profileName(value)
+    if type(value) ~= "string" then return nil end
+    local name = trim(value)
+    if name == "" or #name > 64 or name:find("[%c]") or name == NONE then return nil end
+    return name
+end
+
+local function normalizeProfile(value)
+    if type(value) ~= "table" or type(value.style) ~= "table" or type(value.ability) ~= "table" then return nil end
+    local result = { style = defaults(), ability = defaults(), openUI = openKey(value.openUI),
+        lastMode = value.lastMode == "ability" and "ability" or "style",
+        webhook = type(value.webhook) == "string" and trim(value.webhook) or "", webhookEnabled = value.webhookEnabled == true }
+    for _, key in ipairs({ "style", "ability" }) do
+        local prefs = value[key]
+        local amount = tonumber(prefs.limit)
+        if not amount or amount % 1 ~= 0 or amount < 1 or amount > 100 then return nil end
+        loadMode(result[key], prefs)
+    end
+    -- Uma unica rodada controla a tela e a reconexao de cada vez.
+    if result.style.enabled and result.ability.enabled then result[result.lastMode == "style" and "ability" or "style"].enabled = false end
+    return result
+end
+
+local function emptyProfiles()
+    return { version = 1, userId = LocalPlayer.UserId, placeId = game.PlaceId, selected = "", autoLoad = false, profiles = {} }
+end
+
+local function readProfiles()
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return emptyProfiles() end
+    local ok, result = pcall(function()
+        if not isfile(PROFILE_FILE) then return emptyProfiles() end
+        local data = HttpService:JSONDecode(readfile(PROFILE_FILE))
+        assert(type(data) == "table" and data.version == 1 and type(data.profiles) == "table", "Arquivo de configs invalido")
+        assert(data.userId == LocalPlayer.UserId and data.placeId == game.PlaceId, "Configs de outra conta ou jogo")
+        local cleaned = emptyProfiles()
+        local count = 0
+        for name, profile in pairs(data.profiles) do
+            local safeName, safeProfile = profileName(name), normalizeProfile(profile)
+            if safeName == name and safeProfile and count < 50 then cleaned.profiles[name] = safeProfile; count = count + 1 end
+        end
+        cleaned.selected = type(data.selected) == "string" and cleaned.profiles[data.selected] and data.selected or ""
+        cleaned.autoLoad = data.autoLoad == true and cleaned.selected ~= ""
+        return cleaned
+    end)
+    if not ok then return nil, tostring(result) end
+    return result
+end
+
+local profileStore, profileReadError = readProfiles()
+if not profileStore then
+    profileStore = emptyProfiles()
+    record("Configuracoes nomeadas nao carregadas: " .. tostring(profileReadError))
+end
+local startupMode
+local queuedContinuation = type(suppliedResume) == "table" and suppliedResume.continueRun == true
+    and suppliedResume.userId == LocalPlayer.UserId and suppliedResume.placeId == game.PlaceId
+    and (suppliedResume.mode == "style" or suppliedResume.mode == "ability")
+local staleContinuation = queuedContinuation and (tonumber(suppliedResume.stopGeneration) or -1) < state.stopGeneration
+if queuedContinuation and not staleContinuation then
     loadMode(suppliedResume.mode == "style" and state or state.ability, suppliedResume)
-    state.lastMode, state.resumeMode = suppliedResume.mode, suppliedResume.mode
-    state.autoStart, state.paused = suppliedResume.autoStart ~= false, false
+    startupMode = suppliedResume.mode
+    state.lastMode, state.resumeMode = startupMode, startupMode
+    state.autoStart, state.paused = true, false
     if suppliedResume.unfinished == false then state.unfinished = nil
     elseif suppliedResume.unfinished ~= nil then state.unfinished = loadUnfinished(suppliedResume.unfinished) end
+elseif not staleContinuation and state.resumeVersion == controller.version and not state.paused
+    and state.autoStart and (state.resumeMode == "style" or state.resumeMode == "ability") then
+    -- AutoExec tambem pode continuar uma rodada iniciada manualmente nesta versao.
+    startupMode = state.resumeMode
+elseif not staleContinuation and profileStore.autoLoad then
+    local profile = profileStore.profiles[profileStore.selected]
+    if profile then
+        loadMode(state, profile.style)
+        loadMode(state.ability, profile.ability)
+        state.openUI, state.lastMode = profile.openUI, profile.lastMode
+        state.webhook, state.webhookEnabled = profile.webhook, profile.webhookEnabled
+        startupMode = profile[profile.lastMode].enabled and profile.lastMode
+            or (profile.style.enabled and "style" or (profile.ability.enabled and "ability" or nil))
+        state.paused = false
+        record("Auto Load Config: " .. profileStore.selected .. (startupMode and "; Auto Spin salvo ativado." or "; sem Auto Spin ativado."))
+    end
 end
+if not startupMode then state.autoStart = false; state.resumeMode = "" end
+state.enabled, state.ability.enabled = false, false
 state.resumeFlow, state.pendingBatch = nil, nil
+
 
 local function saveState()
     state.resumeFlow, state.pendingBatch = nil, nil
@@ -222,6 +319,8 @@ function controller:Stop()
     end
     flushDiagnostics()
     state.unfinished = nil
+    state.stopGeneration = state.stopGeneration + 1
+    state.resumeVersion = ""
     state.paused = true
     state.resumeMode = ""
     state.resumeFlow = nil
@@ -277,6 +376,7 @@ if not ModernV2 then
 end
 local windowOk, Window = pcall(function() return ModernV2:Window({
     Title = "Diamond Store | Estilos e Habilidades",
+    Keybind = openKey(state.openUI),
     Content = "Volleyball Legends - Edicao Diamond",
     Color = Color3.fromRGB(0, 160, 255),
     Size = UDim2.fromOffset(590, 450),
@@ -291,6 +391,8 @@ if not windowOk or type(Window) ~= "table" then
     warn("[Diamond Store] Falha ao criar o painel. Nenhum giro enviado; reexecute quando a interface estiver disponivel.")
     return
 end
+state.openUI = openKey(state.openUI)
+Window.Keybind = state.openUI
 controller.Window = Window
 sharedEnvironment.DiamondStoreController = controller
 if type(Window.OnDestroy) == "function" then
@@ -304,7 +406,7 @@ if type(Window.OnDestroy) == "function" then
         controller.connections = {}
     end)
 end
-record("Painel ModernV2 original carregado. Versao single-mode-v10: sem espera por devolucao ou lote pendente.")
+record("Painel ModernV2 original carregado. Versao single-mode-v11: sem espera por devolucao ou lote pendente.")
 
 local function notify(title, content, duration)
     pcall(function()
@@ -414,6 +516,7 @@ end
 -- Arquivo de preferencias e opcional para girar; a retomada tambem leva a selecao.
 local function checkpoint(run, reason, persist)
     state.resumeMode = run.mode.key
+    state.resumeVersion = controller.version
     state.resumeFlow, state.pendingBatch = nil, nil
     return persist == false or saveState()
 end
@@ -793,6 +896,7 @@ local function invokeRoll(run, remote)
     if not run.journalStarted then
         state.unfinished = { mode = run.mode.key, phase = "rolling", beforeName = run.beforeName or "", possibleTarget = false }
         run.journalStarted = true
+        state.resumeMode, state.resumeVersion = run.mode.key, controller.version
         saveState() -- melhor esforco; nao condiciona o envio do giro
     end
     if run.cancelled or not controller.alive then return nil, "stopped" end
@@ -953,6 +1057,10 @@ local function stopMode(mode, reset)
     if controller.rejoinRun and controller.rejoinRun.mode == mode then controller.rejoinRun.cancelled = true; controller.rejoining = false end
     if state.resumeFlow and state.resumeFlow.mode == mode.key then state.resumeFlow = nil end
     state.paused = true
+    state.unfinished = nil
+    state.stopGeneration = state.stopGeneration + 1
+    state.resumeVersion = ""
+    if mode.setAutoState then mode.setAutoState(false) end
     if activeRun and activeRun.mode == mode then activeRun.cancelled = true end
     if state.resumeMode == mode.key then state.resumeMode = "" end
     if reset then
@@ -966,7 +1074,7 @@ local function stopMode(mode, reset)
         mode.limitValid = true
         mode.uiUpdating = true
         local ok, err = pcall(function()
-            for _, control in ipairs(mode.controls or {}) do control:SetValue(NONE) end
+            for _, control in ipairs(mode.controls or {}) do control:SetValue({}) end
             if mode.spinControl then mode.spinControl:SetValue("Normal") end
             if mode.limitControl then mode.limitControl:SetValue(tostring(DEFAULT_LIMIT)) end
             if mode.rarityControl then mode.rarityControl:SetValue("") end
@@ -1041,6 +1149,54 @@ local function activateGameButton(button, preferred)
     return false
 end
 
+-- Seleciona o slot pelo proprio botao de equipamento do jogo. Nao adivinha argumentos de remotes.
+local function slotEntries(mode)
+    local panel = panelFor(mode)
+    local parent = panel and panel:FindFirstChild("LeftSidePanel")
+    local entries = {}
+    for _, slot in ipairs(parent and parent:GetChildren() or {}) do
+        local number = tonumber(slot.Name:match("^Slot(%d+)$"))
+        local title, status = slot:FindFirstChild("Title"), slot:FindFirstChild("Subheader")
+        if number and title then
+            local name, header = textOf(title), norm(textOf(status))
+            if usableName(name) and header ~= "locked" and header ~= "bloqueado" then
+                table.insert(entries, { id = slot.Name, number = number, root = slot })
+            end
+        end
+    end
+    table.sort(entries, function(a, b) return a.number < b.number end)
+    return entries
+end
+
+local function selectRunSlot(run)
+    if not run.slot or run.slot == "" then return true end
+    local entry
+    for _, candidate in ipairs(slotEntries(run.mode)) do if candidate.id == run.slot then entry = candidate; break end end
+    if not entry then return false, "O slot escolhido nao esta disponivel ou esta bloqueado: " .. run.slot end
+    local _, equipped = getEquipped(run.mode)
+    if equipped == run.slot then return true end
+    local button
+    local function isButton(object) return object:IsA("GuiButton") or object:IsA("TextButton") or object:IsA("ImageButton") end
+    if isButton(entry.root) then button = entry.root end
+    if not button then
+        for _, child in ipairs(entry.root:GetDescendants()) do
+            local name = norm(child.Name)
+            if isButton(child) and (name == "select" or name == "selectbtn" or name == "selectbutton"
+                or name == "equip" or name == "equipbtn" or name == "equipbutton" or name == "button") then button = child; break end
+        end
+    end
+    if not button or not activateGameButton(button) then return false, "Nao consegui acionar o botao do slot " .. run.slot .. ". Nenhum giro enviado." end
+    local deadline = os.clock() + RESULT_TIMEOUT
+    repeat
+        if run.cancelled or not controller.alive then return false, "Operacao cancelada." end
+        local name, currentSlot = getEquipped(run.mode)
+        if currentSlot == run.slot and name and sameResult(run, name, getCurrent(run.mode)) then return true end
+        RunService.Heartbeat:Wait()
+    until os.clock() >= deadline
+    return false, "O jogo nao confirmou a selecao do slot " .. run.slot .. ". Nenhum giro enviado."
+end
+
+
 local function prepareGamePanel(mode, needOpen)
     local panel = panelFor(mode)
     if catalogCount(mode) > 0 and (not needOpen or (panel and panel.Visible == true)) then return true end
@@ -1103,12 +1259,13 @@ local function queueResume(run)
     local resume = string.format("{userId=%d,placeId=%d,mode=%q,spinType=%q,limit=%d,rarity=%q,autoStart=%s,targets={%q,%q,%q,%q}}",
         LocalPlayer.UserId, game.PlaceId, run.mode.key, settings.spinType, settings.limit, settings.rarity,
         tostring(state.autoStart), settings.targets[1], settings.targets[2], settings.targets[3], settings.targets[4])
+    resume = resume:sub(1, -2) .. string.format(",continueRun=true,stopGeneration=%d,slot=%q}", state.stopGeneration, settings.slot or "")
     local interrupted = state.unfinished
     local journal = interrupted and string.format("{mode=%q,phase=%q,beforeName=%q,possibleTarget=%s}",
         interrupted.mode, interrupted.phase, interrupted.beforeName, tostring(interrupted.possibleTarget)) or "false"
     resume = resume:sub(1, -2) .. ",unfinished=" .. journal .. "}"
     local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. resumeUrl .. '"); '
-        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v10",1,true),'
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v11",1,true),'
         .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
         .. 'local f,e=loadstring(s); assert(f,e); f("' .. resumeUrl .. '",' .. resume .. ') end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
     local ok, response = pcall(queue, loader)
@@ -1220,10 +1377,12 @@ local function startMode(mode, automatic)
         mode = mode, targets = selected, targetSet = targetSet, target = table.concat(selected, " ou "),
         spinType = settings.spinType, limit = settings.limit, done = 0,
         rarity = settings.rarity, targetsValid = targetsValid,
+        slot = settings.slot ~= "" and settings.slot or nil,
         catalog = catalog, cancelled = false,
     }
     -- Alvo, tipo e limite ficam fixos durante a rodada; mudancas valem na proxima.
     state.paused = false
+    state.autoStart = true
     if not automatic then state.resumeFlow = nil; state.resumeMode = "" end
     busy = true
     activeRun = run
@@ -1239,6 +1398,8 @@ local function startMode(mode, automatic)
                 if not prepareGamePanel(mode, true) then
                     return "error", "Nao consegui preparar a tela automaticamente. Copie o diagnostico; nenhum giro foi enviado."
                 end
+                local slotOk, slotMessage = selectRunSlot(run)
+                if not slotOk then run.hardStop = true; return "error", slotMessage end
                 return runRolls(run)
             end)
             run.pending = false
@@ -1303,254 +1464,384 @@ local function startMode(mode, automatic)
         end
         activeRun = nil
         busy = false
-        if not controller.rejoining and mode.setAutoState then mode.setAutoState(false) end
+        if not controller.rejoining and mode.setAutoState then mode.setAutoState(false); saveState() end
         flushDiagnostics()
     end)
 end
 
+local autoSpinTab = Window:AddTab({ Name = "Auto Spin", Icon = "crosshairs", Type = "Double" })
 local function buildModeTab(mode)
-    local tab = Window:AddTab({ Name = mode.plural, Icon = "crosshairs", Type = "Double" })
-    if tab.Signal and type(tab.Signal.Connect) == "function" then
-        table.insert(controller.connections, tab.Signal:Connect(function(selected)
-            if selected and ready and not busy and not controller.rejoining then
-                controller.catalogRequested = mode.key
-            end
-        end))
-    end
-    local section = tab:AddSection({ Name = "DIAMOND STORE | " .. mode.plural:upper(), Position = "Center" })
+    local style = mode.key == "style"
+    local prefix = style and "Style" or "Ability"
+    local section = autoSpinTab:AddSection({ Name = style and "STYLES SECRET+" or "ABILITIES SECRET+", Position = style and "Left" or "Right" })
     local settings = mode.settings
-    mode.pendingTargets = {}
-    mode.controls = {}
-    mode.limitValid = true
+    mode.pendingTargets, mode.controls, mode.limitValid = {}, {}, true
     for i = 1, 4 do
         mode.pendingTargets[i] = settings.targets[i] ~= "" and settings.targets[i] or (settings.pendingTargets[i] or "")
         settings.targets[i] = ""
     end
-    settings.pendingTargets = mode.pendingTargets
-    settings.target = ""
-    local catalog, optionMap, optionLabels = {}, {}, {}
-    local cachedValues, signature = { NONE }, nil
+    settings.pendingTargets, settings.target = mode.pendingTargets, ""
+    local catalog, cachedValues, optionMap, optionLabels, signature = {}, { NONE }, {}, {}, nil
     local updating = false
-
     local function refreshCatalog(force)
         if updating or not controller.alive then return #cachedValues - 1 end
-        catalog = getCatalog(mode)
+        catalog = getCatalog(mode, settings.spinType)
         local entries, seen = {}, {}
         for _, entry in pairs(catalog) do
-            if entry.selectable and not seen[norm(entry.id)] then
-                seen[norm(entry.id)] = true
-                table.insert(entries, entry)
-            end
+            if entry.selectable and not seen[norm(entry.id)] then seen[norm(entry.id)] = true; table.insert(entries, entry) end
         end
-        table.sort(entries, function(a, b)
-            if a.rarity ~= b.rarity then return a.rarity < b.rarity end
-            return a.name:lower() < b.name:lower()
-        end)
+        table.sort(entries, function(a, b) return a.rarity == b.rarity and a.name:lower() < b.name:lower() or (a.rarity ~= b.rarity and a.rarity < b.rarity) end)
         local values, maps, labels = { NONE }, {}, {}
         for _, entry in ipairs(entries) do
             local label = entry.name .. " [" .. entry.rarity .. "]"
-            table.insert(values, label)
-            maps[label] = entry
-            labels[norm(entry.id)] = label
+            table.insert(values, label); maps[label], labels[norm(entry.id)] = entry, label
         end
-        local newSignature = table.concat(values, "\n")
-        local changed = signature ~= newSignature
+        local nextSignature = table.concat(values, "\n")
+        local changed = signature ~= nextSignature
         optionMap, optionLabels, cachedValues = maps, labels, values
         updating = true
-        local stateChanged = false
+        local stateChanged, selected = false, {}
         local ok, err = pcall(function()
             for i = 1, 4 do
                 local raw = settings.targets[i] ~= "" and settings.targets[i] or mode.pendingTargets[i]
                 local entry = raw and catalog[norm(raw)]
-                local label = NONE
                 if entry and entry.selectable then
-                    label = optionLabels[norm(entry.id)]
+                    selected[optionLabels[norm(entry.id)]] = true
                     if settings.targets[i] ~= entry.name then stateChanged = true end
-                    settings.targets[i] = entry.name
-                    mode.pendingTargets[i] = ""
+                    settings.targets[i], mode.pendingTargets[i] = entry.name, ""
                 elseif raw and raw ~= "" then
                     if settings.targets[i] ~= "" then stateChanged = true end
-                    mode.pendingTargets[i] = raw
-                    settings.targets[i] = ""
+                    mode.pendingTargets[i], settings.targets[i] = raw, ""
                 end
-                local control = mode.controls[i]
-                if control then
-                    if force or changed then control:SetValues(values) end
-                    if force or changed or control:GetValue() ~= label then control:SetValue(label) end
-                end
+            end
+            if mode.targetControl then
+                if force or changed then mode.targetControl:SetValues(values) end
+                if force or changed or stateChanged then mode.targetControl:SetValue(selected) end
             end
         end)
         updating = false
-        if not ok then error("Falha ao atualizar os seletores ModernV2: " .. tostring(err)) end
-        signature = newSignature
-        settings.target = settings.targets[1]
+        if not ok then error("Falha ao atualizar Select " .. prefix .. ": " .. tostring(err)) end
+        signature, settings.target = nextSignature, settings.targets[1]
         if stateChanged and ready then saveState() end
         return #entries
     end
     mode.refreshCatalog = refreshCatalog
     refreshCatalog(false)
-
-    for index = 1, 4 do
-        local slot = index
-        local entry = catalog[norm(settings.targets[slot])]
-        local initial = entry and optionLabels[norm(entry.id)] or NONE
-        local control = section:AddDropdown({
-            Name = "Alvo " .. slot .. (slot > 1 and " (opcional)" or ""),
-            Values = cachedValues, Default = initial, Flag = mode.key .. "_target_" .. slot,
-            Size = 170, Search = true, Multi = false, AutoUpdate = false,
-            DropdownPosition = "Center", AutoSelectFirst = false,
-            Callback = function(value)
-                if not ready or updating or mode.uiUpdating or not controller.alive then return end
-                if value == nil or value == NONE then
-                    settings.targets[slot] = ""
-                    mode.pendingTargets[slot] = ""
-                else
-                    local found = optionMap[tostring(value)]
-                    if not found then return end
-                    local fresh = getCatalog(mode)[norm(found.id)]
-                    if not fresh or not fresh.selectable then
-                        refreshCatalog(true)
-                        notify("Diamond Store", "A opcao mudou no catalogo. Atualizei a lista; escolha novamente.")
-                        return
-                    end
-                    settings.targets[slot] = fresh.name
-                    mode.pendingTargets[slot] = ""
-                end
-                settings.target = settings.targets[1]
-                state.lastMode = mode.key
-                saveState()
-            end,
-        })
-        assert(control and type(control.SetValues) == "function" and type(control.SetValue) == "function"
-            and type(control.GetValue) == "function", "A biblioteca ModernV2 nao oferece os metodos de seletor esperados.")
-        table.insert(mode.controls, control)
-        table.insert(controller.dropdowns, control)
-        if control.OpenSignal and type(control.OpenSignal.Connect) == "function" then
-            table.insert(controller.connections, control.OpenSignal:Connect(function(open)
-                if open and controller.alive then
-                    local count = refreshCatalog(false)
-                    if count == 0 and not busy and not controller.rejoining then controller.catalogRequested = mode.key end
-                end
-            end))
-        end
+    local initial = {}
+    for i = 1, 4 do
+        local entry = catalog[norm(settings.targets[i])]
+        if entry then initial[optionLabels[norm(entry.id)]] = true end
     end
-    section:AddButton({
-        Name = "Atualizar lista (Secret / Ultra / Evo)",
-        Callback = function()
-            local count = refreshCatalog(true)
-            if count == 0 and not busy and not controller.rejoining then controller.catalogRequested = mode.key end
-            record(mode.plural .. ": " .. count .. " opcoes atualizadas nos quatro seletores.")
-            notify("Diamond Store | " .. mode.plural, count > 0
-                and (count .. " opcoes carregadas. Clique em um dos quatro campos Alvo.")
-                or ("Preparacao da aba solicitada; a lista sera preenchida assim que o jogo carregar os nomes."), 8)
-        end,
-    })
-    mode.spinControl = section:AddDropdown({
-        Name = "Tipo de giro", Values = { "Normal", "Lucky" },
-        Default = settings.spinType, Flag = mode.key .. "_spinType",
+    mode.targetControl = section:AddDropdown({
+        Name = style and "Select Style" or "Select Abilities", Values = cachedValues, Default = initial,
+        Flag = mode.key .. "_targets", Multi = true, Search = true, Size = 170, AutoUpdate = false, AutoSelectFirst = false,
         Callback = function(value)
-            if not ready or updating or mode.uiUpdating or (value ~= "Normal" and value ~= "Lucky") then return end
-            settings.spinType = value
-            state.lastMode = mode.key
+            if not ready or updating or mode.uiUpdating or type(value) ~= "table" then return end
+            local names, seen, clear = {}, {}, value[NONE] == true
+            if not clear then
+                for _, label in ipairs(cachedValues) do
+                    if value[label] == true then
+                        local entry = optionMap[label]
+                        local fresh = entry and getCatalog(mode, settings.spinType)[norm(entry.id)]
+                        if fresh and fresh.selectable and not seen[norm(fresh.id)] then
+                            table.insert(names, fresh.name); seen[norm(fresh.id)] = true
+                        end
+                    end
+                end
+            end
+            if #names > 4 then
+                refreshCatalog(true)
+                notify("Diamond Store", "Escolha no maximo quatro alvos por tipo.")
+                return
+            end
+            for i = 1, 4 do settings.targets[i], mode.pendingTargets[i] = names[i] or "", "" end
+            settings.target, state.lastMode = settings.targets[1], mode.key
             refreshCatalog(true)
             saveState()
         end,
     })
-    table.insert(controller.dropdowns, mode.spinControl)
-    mode.limitControl = addInput(section, {
-        Name = "Quantidade de giros (1 a 100)", Placeholder = "Inteiro de 1 a 100",
-        Default = tostring(settings.limit), Flag = mode.key .. "_limit_input", Size = 150,
+    table.insert(mode.controls, mode.targetControl)
+    table.insert(controller.dropdowns, mode.targetControl)
+    if mode.targetControl.OpenSignal then
+        table.insert(controller.connections, mode.targetControl.OpenSignal:Connect(function(open)
+            if open and controller.alive and refreshCatalog(false) == 0 and not busy and not controller.rejoining then controller.catalogRequested = mode.key end
+        end))
+    end
+    mode.spinControl = section:AddDropdown({
+        Name = prefix .. " Spin Type", Values = { "Normal", "Lucky" }, Default = settings.spinType,
         Callback = function(value)
-            if not ready or mode.uiUpdating then return end
-            local text = trim(value)
-            local number = tonumber(text)
-            mode.limitValid = text:match("^%d+$") ~= nil and number ~= nil and number >= 1 and number <= 100
-            if mode.limitValid then
-                settings.limit = number
-                saveState()
-            end
+            if not ready or mode.uiUpdating or (value ~= "Normal" and value ~= "Lucky") then return end
+            settings.spinType, state.lastMode = value, mode.key
+            refreshCatalog(true); saveState()
         end,
     })
-    mode.rarityControl = addInput(section, {
-        Name = "Raridade do alvo (opcional)", Placeholder = "Vazio = buscar no catalogo do jogo",
-        Default = settings.rarity, Flag = mode.key .. "_rarity",
+    table.insert(controller.dropdowns, mode.spinControl)
+    local slotSignature
+    mode.refreshSlots = function(force)
+        local values, available, disabled = { CURRENT_SLOT }, {}, {}
+        for _, entry in ipairs(slotEntries(mode)) do table.insert(values, entry.id); available[entry.id] = true end
+        if settings.slot ~= "" and not available[settings.slot] then table.insert(values, settings.slot); disabled[settings.slot] = true end
+        local nextSignature = table.concat(values, "\n") .. tostring(disabled[settings.slot] == true)
+        if mode.slotControl and (force or slotSignature ~= nextSignature) then
+            local wasUpdating = mode.uiUpdating; mode.uiUpdating = true
+            local ok, err = pcall(function()
+                mode.slotControl:SetValues(values)
+                mode.slotControl:SetDisabledOptions(disabled)
+                mode.slotControl:SetValue(settings.slot ~= "" and settings.slot or CURRENT_SLOT)
+            end)
+            mode.uiUpdating = wasUpdating
+            if not ok then error("Falha ao atualizar " .. prefix .. " Slot: " .. tostring(err)) end
+        end
+        slotSignature = nextSignature
+        return values
+    end
+    mode.slotControl = section:AddDropdown({
+        Name = prefix .. " Slot", Values = mode.refreshSlots(false), Default = settings.slot ~= "" and settings.slot or CURRENT_SLOT,
         Callback = function(value)
             if not ready or mode.uiUpdating then return end
-            settings.rarity = trim(value)
+            local working = activeRun or (controller.rejoining and controller.rejoinRun)
+            if controller.preparing or (working and working.mode == mode) then mode.refreshSlots(true); notify("Diamond Store", "Pare a rodada antes de mudar o slot."); return end
+            if value ~= CURRENT_SLOT then
+                local found = false
+                for _, entry in ipairs(slotEntries(mode)) do if entry.id == value then found = true end end
+                if not found then mode.refreshSlots(true); return end
+            end
+            settings.slot, state.lastMode = value == CURRENT_SLOT and "" or value, mode.key
             saveState()
         end,
     })
+    table.insert(controller.dropdowns, mode.slotControl)
+    mode.refreshSlots(true)
+    mode.limitControl = addInput(section, {
+        Name = prefix .. " Spin Amount", Placeholder = "1 a 100", Default = tostring(settings.limit), Size = 150,
+        Callback = function(value)
+            if not ready or mode.uiUpdating then return end
+            local text, number = trim(value), tonumber(value)
+            mode.limitValid = text:match("^%d+$") ~= nil and number ~= nil and number >= 1 and number <= 100
+            if mode.limitValid then settings.limit = number; saveState() end
+        end,
+    })
     mode.autoControl = section:AddToggle({
-        Name = "Girar automaticamente", Default = false, Flag = mode.key .. "_auto_loop",
+        Name = style and "Auto Spin Style" or "Auto Spin Abilities", Default = false,
         Callback = function(value)
             if not ready or mode.uiUpdating or not controller.alive then return end
             if value == true then startMode(mode) else stopMode(mode, false) end
             local running = (busy and activeRun and activeRun.mode == mode)
                 or (controller.rejoining and controller.rejoinRun and controller.rejoinRun.mode == mode)
-                or controller.requestedMode == mode.key
+                or controller.requestedMode == mode.key or controller.autoMode == mode.key
             mode.setAutoState(running == true)
         end,
     })
     mode.setAutoState = function(value)
-        local previousUpdating = mode.uiUpdating
-        mode.uiUpdating = true
+        local wasUpdating = mode.uiUpdating; mode.uiUpdating = true
+        settings.enabled = value == true
         pcall(function() mode.autoControl:SetValue(value == true) end)
-        mode.uiUpdating = previousUpdating
+        mode.uiUpdating = wasUpdating
     end
-    section:AddButton({ Name = "Iniciar giros", Callback = function() startMode(mode) end })
-    section:AddButton({ Name = "Parar giros", Callback = function() stopMode(mode, false) end })
-    section:AddButton({ Name = "Parar e redefinir", Callback = function() stopMode(mode, true) end })
-    section:AddButton({
-        Name = "Ver alvo e configuracao salvos",
-        Callback = function()
-            notify("Diamond Store | " .. mode.plural,
-                "Alvo: " .. selectedText(settings)
-                .. " | " .. settings.spinType .. " | Limite: " .. settings.limit
-                .. " | Atual: " .. tostring(getCurrent(mode) or "indisponivel"), 7)
-        end,
-    })
-    section:AddButton({
-        Name = "Executar rollback manual",
-        Callback = function()
-            if not ready or not controller.alive or busy or controller.rejoining or (controller.inFlight or 0) > 0 then
-                notify("Diamond Store", "Aguarde a operacao atual terminar.")
-                return
+    section:AddButton({ Name = "Atualizar " .. (style and "Styles" or "Abilities"), Callback = function()
+        mode.refreshSlots(true)
+        local count = refreshCatalog(true)
+        if count == 0 and not busy and not controller.rejoining then controller.catalogRequested = mode.key end
+        notify("Diamond Store", count .. " opcoes Secret / Ultra / Evo identificadas.")
+    end })
+    section:AddButton({ Name = "Parar " .. mode.plural, Callback = function() stopMode(mode, false) end })
+    section:AddButton({ Name = "Rollback " .. mode.plural, Callback = function()
+        if not ready or not controller.alive or busy or controller.rejoining or (controller.inFlight or 0) > 0 then notify("Diamond Store", "Aguarde a operacao atual terminar."); return end
+        local manual = { mode = mode, catalog = getCatalog(mode), targetSet = {}, cancelled = false }
+        for i = 1, 4 do
+            local name = trim(settings.targets[i])
+            if name ~= "" then
+                manual.targetSet[norm(name)] = true
+                local entry = manual.catalog[norm(name)]
+                if entry then manual.targetSet[norm(entry.id)] = true end
             end
-            local manual = { mode = mode, catalog = getCatalog(mode), targetSet = {}, cancelled = false }
-            for i = 1, 4 do
-                local name = trim(mode.settings.targets[i])
-                if name ~= "" then
-                    manual.targetSet[norm(name)] = true
-                    local entry = manual.catalog[norm(name)]
-                    if entry then manual.targetSet[norm(entry.id)] = true end
-                end
-            end
-            busy = true
-            activeRun = manual
-            task.spawn(function()
-                local ok, err = pcall(function()
-                    local success, response = dataRollback(manual)
-                    if not manual.cancelled then
-                        record("Rollback manual: " .. ((success and response ~= false) and "chamada concluida; devolucao nao verificada" or "chamada falhou, foi recusada ou foi bloqueada para preservar um alvo"))
-                        notify("Diamond Store | Rollback", success and response ~= false
-                            and "Chamada concluida. Isso nao confirma devolucao de giros."
-                            or "Chamada falhou, foi recusada ou foi bloqueada para preservar um alvo.", 7)
-                    end
-                end)
-                if not ok then record("Falha no rollback manual: " .. tostring(err)) end
-                activeRun = nil
-                busy = false
-            end)
-        end,
-    })
+        end
+        busy, activeRun = true, manual
+        task.spawn(function()
+            local ok, success, response = pcall(dataRollback, manual)
+            if not manual.cancelled then notify("Diamond Store | Rollback", ok and success and response ~= false
+                and "Chamada concluida. A devolucao depende do servidor." or "Nao foi possivel executar o rollback.", 7) end
+            busy, activeRun = false, nil
+        end)
+    end })
 end
 
 buildModeTab(modes.style)
 buildModeTab(modes.ability)
 
-local discordTab = Window:AddTab({ Name = "Discord", Icon = "bell" })
+
+local configTab = Window:AddTab({ Name = "Configs", Icon = "gear" })
+local webhookControl, webhookToggle
+local configSection = configTab:AddSection({ Name = "CONFIGURACOES SALVAS", Position = "Center" })
+local profileUiUpdating, configDraft = false, ""
+local configPicker, autoLoadControl, keyControl
+local function equalTables(a, b)
+    if type(a) ~= type(b) then return false end
+    if type(a) ~= "table" then return a == b end
+    for key, value in pairs(a) do if not equalTables(value, b[key]) then return false end end
+    for key in pairs(b) do if a[key] == nil then return false end end
+    return true
+end
+
+local function writeProfiles(candidate)
+    if type(writefile) ~= "function" or type(readfile) ~= "function" or type(isfile) ~= "function" then return false, "O executor nao oferece leitura e gravacao de arquivos." end
+    local ok, err = pcall(function()
+        local response = writefile(PROFILE_FILE, HttpService:JSONEncode(candidate))
+        assert(response ~= false and isfile(PROFILE_FILE), "Gravacao recusada")
+        assert(equalTables(candidate, HttpService:JSONDecode(readfile(PROFILE_FILE))), "Nao consegui confirmar o arquivo salvo")
+    end)
+    if not ok then return false, tostring(err) end
+    profileStore = candidate
+    return true
+end
+
+local function refreshProfileControls()
+    local names = { NONE }
+    for name in pairs(profileStore.profiles) do table.insert(names, name) end
+    table.sort(names, function(a, b) if a == NONE then return true elseif b == NONE then return false end; return a:lower() < b:lower() end)
+    profileUiUpdating = true
+    if configPicker then configPicker:SetValues(names); configPicker:SetValue(profileStore.selected ~= "" and profileStore.selected or NONE) end
+    if autoLoadControl then autoLoadControl:SetValue(profileStore.autoLoad) end
+    profileUiUpdating = false
+    return names
+end
+
+local function captureProfile()
+    local profile = { style = defaults(), ability = defaults(), openUI = openKey(state.openUI), lastMode = state.lastMode,
+        webhook = state.webhook, webhookEnabled = state.webhookEnabled }
+    for _, key in ipairs({ "style", "ability" }) do
+        local mode = modes[key]
+        if not mode.limitValid then return nil, "Digite um limite inteiro de 1 a 100 antes de salvar." end
+        loadMode(profile[key], mode.settings)
+        for i = 1, 4 do
+            if profile[key].targets[i] == "" then profile[key].targets[i] = mode.pendingTargets[i] or "" end
+            profile[key].pendingTargets[i] = ""
+        end
+        profile[key].target = profile[key].targets[1]
+    end
+    return normalizeProfile(profile)
+end
+
+keyControl = configSection:AddKeybind({
+    Name = "Open UI", Default = state.openUI, Mode = "Toggle", Blacklist = { "M1B", "M2B", "Unknown" },
+    ChangedCallback = function(value)
+        if not ready or profileUiUpdating then return end
+        state.openUI = openKey(value)
+        Window.Keybind = state.openUI
+        saveState()
+    end,
+})
+addInput(configSection, { Name = "Config Name", Placeholder = "Nome da nova configuracao", Default = "", Callback = function(value) configDraft = trim(value) end })
+configPicker = configSection:AddDropdown({
+    Name = "Select Config", Values = refreshProfileControls(), Default = profileStore.selected ~= "" and profileStore.selected or NONE,
+    Search = true, AutoSelectFirst = false,
+    Callback = function(value)
+        if not ready or profileUiUpdating then return end
+        if value ~= NONE and not profileStore.profiles[value] then return end
+        local nextStore = copyTable(profileStore)
+        nextStore.selected = value == NONE and "" or value
+        if nextStore.selected == "" then nextStore.autoLoad = false end
+        local ok, err = writeProfiles(nextStore)
+        refreshProfileControls()
+        if not ok then notify("Diamond Store | Configs", err, 7) end
+    end,
+})
+table.insert(controller.dropdowns, configPicker)
+
+configSection:AddButton({ Name = "Save Config", Callback = function()
+    local name = profileName(configDraft)
+    if not name then notify("Diamond Store | Configs", "Preencha Config Name com um nome de 1 a 64 caracteres."); return end
+    local count = 0
+    for existing in pairs(profileStore.profiles) do
+        count = count + 1
+        if existing:lower() == name:lower() then notify("Diamond Store | Configs", "Esse nome ja existe. Use Overwrite Config para atualizar."); return end
+    end
+    if count >= 50 then notify("Diamond Store | Configs", "Limite de 50 configuracoes atingido."); return end
+    local profile, err = captureProfile()
+    if not profile then notify("Diamond Store | Configs", err or "Configuracao invalida."); return end
+    local nextStore = copyTable(profileStore)
+    nextStore.profiles[name], nextStore.selected = profile, name
+    local ok, message = writeProfiles(nextStore)
+    refreshProfileControls()
+    notify("Diamond Store | Configs", ok and ("Configuracao salva: " .. name) or message, 6)
+end })
+
+local function applyProfile(profile)
+    local wasReady = ready; ready = false; profileUiUpdating = true
+    controller.autoMode, controller.requestedMode = nil, nil
+    pendingResumeCancelled = false
+    local ok, err = pcall(function()
+        for _, key in ipairs({ "style", "ability" }) do
+            local mode, prefs = modes[key], profile[key]
+            loadMode(mode.settings, prefs)
+            mode.pendingTargets = {}
+            for i = 1, 4 do mode.pendingTargets[i], mode.settings.targets[i] = prefs.targets[i] ~= "" and prefs.targets[i] or prefs.pendingTargets[i], "" end
+            mode.settings.pendingTargets, mode.settings.target = mode.pendingTargets, ""
+            mode.limitValid = true
+            mode.spinControl:SetValue(prefs.spinType)
+            mode.limitControl:SetValue(tostring(prefs.limit))
+            mode.refreshSlots(true); mode.refreshCatalog(true); mode.setAutoState(false)
+        end
+        state.openUI, state.lastMode = profile.openUI, profile.lastMode
+        Window.Keybind = state.openUI
+        keyControl:SetValue(state.openUI)
+        state.webhook, state.webhookEnabled = profile.webhook, profile.webhookEnabled
+        webhookControl:SetValue(state.webhook); webhookToggle:SetValue(state.webhookEnabled)
+        state.paused, state.resumeMode, state.resumeVersion, state.unfinished = false, "", "", nil
+        state.autoStart = false
+    end)
+    ready, profileUiUpdating = wasReady, false
+    if not ok then record("Falha ao carregar config: " .. tostring(err)); return false end
+    if profileStore.autoLoad then
+        controller.autoMode = profile[profile.lastMode].enabled and profile.lastMode
+            or (profile.style.enabled and "style" or (profile.ability.enabled and "ability" or nil))
+    end
+    if controller.autoMode then modes[controller.autoMode].setAutoState(true); controller.maintenanceRequested = true end
+    saveState()
+    return true
+end
+
+configSection:AddButton({ Name = "Load Config", Callback = function()
+    if busy or controller.preparing or controller.rejoining or (controller.inFlight or 0) > 0 then notify("Diamond Store | Configs", "Pare a rodada antes de carregar outra configuracao."); return end
+    local profile = profileStore.profiles[profileStore.selected]
+    if not profile then notify("Diamond Store | Configs", "Escolha uma configuracao em Select Config."); return end
+    local ok = applyProfile(profile)
+    notify("Diamond Store | Configs", ok and ("Configuracao carregada: " .. profileStore.selected
+        .. (controller.autoMode and ". Auto Spin salvo ativado; iniciando." or ". Auto Spin aguardando ativacao manual.")) or "Nao consegui aplicar a configuracao.", 7)
+end })
+
+configSection:AddButton({ Name = "Overwrite Config", Callback = function()
+    local name = profileStore.selected
+    if not profileStore.profiles[name] then notify("Diamond Store | Configs", "Selecione a configuracao que deseja atualizar."); return end
+    local profile, err = captureProfile()
+    if not profile then notify("Diamond Store | Configs", err or "Configuracao invalida."); return end
+    local nextStore = copyTable(profileStore); nextStore.profiles[name] = profile
+    local ok, message = writeProfiles(nextStore)
+    refreshProfileControls()
+    notify("Diamond Store | Configs", ok and ("Configuracao atualizada: " .. name) or message, 6)
+end })
+
+autoLoadControl = configSection:AddToggle({
+    Name = "Auto Load Config", Default = profileStore.autoLoad,
+    Callback = function(value)
+        if not ready or profileUiUpdating then return end
+        if value == true and not profileStore.profiles[profileStore.selected] then refreshProfileControls(); notify("Diamond Store | Configs", "Salve e selecione uma configuracao primeiro."); return end
+        local nextStore = copyTable(profileStore); nextStore.autoLoad = value == true
+        local ok, err = writeProfiles(nextStore)
+        refreshProfileControls()
+        notify("Diamond Store | Configs", not ok and err or (nextStore.autoLoad
+            and "Auto Load ligado. Ao executar o hub, carrega a config selecionada e so inicia o Auto Spin se foi salvo ativado."
+            or "Auto Load desligado. A configuracao nao inicia o hub automaticamente."), 8)
+    end,
+})
+configSection:AddParagraph({ Name = "Inicio automatico", RichText = false,
+    Content = "Salve a config com Auto Spin ativado e ligue Auto Load Config. Uma rodada iniciada manualmente continua apos o relogin. Parar tudo cancela a retomada atual." })
+refreshProfileControls()
+
+
+local discordTab = configTab
 local discordSection = discordTab:AddSection({ Name = "AVISOS DE ESTILOS E HABILIDADES", Position = "Center" })
-local webhookControl = addInput(discordSection, {
+webhookControl = addInput(discordSection, {
     Name = "URL do webhook", Placeholder = "https://discord.com/api/webhooks/...", Default = state.webhook,
     Flag = "shared_webhook",
     Callback = function(value)
@@ -1560,7 +1851,7 @@ local webhookControl = addInput(discordSection, {
         notify("Diamond Store | Discord", "Webhook salvo. Nao compartilhe a URL nem o arquivo de estado.")
     end,
 })
-local webhookToggle = discordSection:AddToggle({
+webhookToggle = discordSection:AddToggle({
     Name = "Avisar quando obter o alvo", Default = state.webhookEnabled, Flag = "shared_discordEnabled",
     Callback = function(value)
         if not ready then return end
@@ -1602,7 +1893,7 @@ discordSection:AddButton({
     end,
 })
 
-local diagnosticTab = Window:AddTab({ Name = "Diagnostico", Icon = "stethoscope" })
+local diagnosticTab = configTab
 local diagnosticSection = diagnosticTab:AddSection({ Name = "VERIFICAR SISTEMA", Position = "Center" })
 local diagnosticReport = diagnosticSection:AddParagraph({
     Name = "Situacao atual", RichText = false,
@@ -1631,95 +1922,20 @@ diagnosticSection:AddButton({
     end,
 })
 
-local configTab = Window:AddTab({ Name = "Configuracoes", Icon = "gear" })
-local configSection = configTab:AddSection({ Name = "PREFERENCIAS", Position = "Center" })
-configSection:AddButton({
-    Name = "Copiar diagnostico",
-    Callback = function()
-        local report = table.concat(diagnostics, "\n")
-        print(report)
-        local clipboard = Environment.setclipboard or sharedEnvironment.setclipboard
-        local copied = type(clipboard) == "function" and pcall(clipboard, report)
-        notify("Diamond Store", copied and "Diagnostico copiado. Cole na conversa." or "Diagnostico registrado no console e salvo quando permitido.", 6)
-    end,
-})
-local autoStartControl = configSection:AddToggle({
-    Name = "Iniciar automaticamente ao executar",
-    Default = state.autoStart,
-    Callback = function(value)
-        if not ready then return end
-        state.autoStart = value == true
-        if state.autoStart then state.paused = false end
-        if not state.autoStart then
-            controller.autoMode = nil
-            controller.requestedMode = nil
-        end
-        saveState()
-    end,
-})
-configSection:AddButton({
-    Name = "Salvar configuracao",
-    Callback = function()
-        local success = saveState()
-        notify("Diamond Store", success and "Configuracoes das duas abas salvas." or "Seu executor nao conseguiu salvar o arquivo de configuracao.")
-    end,
-})
-configSection:AddButton({
-    Name = "Carregar configuracao",
-    Callback = function()
-        if busy or controller.preparing or controller.rejoining or (controller.inFlight or 0) > 0 then
-            notify("Diamond Store", "Aguarde a operacao atual antes de carregar as preferencias."); return
-        end
-        local ok, data = pcall(function()
-            if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
-            local path = isfile(STATE_FILE) and STATE_FILE or (isfile(LEGACY_STATE_FILE) and LEGACY_STATE_FILE or nil)
-            return path and HttpService:JSONDecode(readfile(path)) or nil
-        end)
-        if not ok or type(data) ~= "table" then notify("Diamond Store", "Nenhuma configuracao valida encontrada."); return end
-        if (data.userId and data.userId ~= LocalPlayer.UserId) or (data.placeId and data.placeId ~= game.PlaceId) then
-            notify("Diamond Store", "Essa configuracao pertence a outra conta ou jogo."); return
-        end
-        local wasReady = ready
-        ready = false
-        controller.autoMode, controller.requestedMode = nil, nil
-        local applied, err = pcall(function()
-            for _, key in ipairs({ "style", "ability" }) do
-                local mode = modes[key]
-                local prefs = defaults()
-                loadMode(prefs, key == "style" and data or data.ability)
-                loadMode(mode.settings, prefs)
-                mode.pendingTargets = {}
-                for i = 1, 4 do
-                    mode.pendingTargets[i] = prefs.targets[i] ~= "" and prefs.targets[i] or prefs.pendingTargets[i]
-                    mode.settings.targets[i] = ""
-                end
-                mode.settings.pendingTargets = mode.pendingTargets
-                mode.settings.target = ""
-                mode.limitValid = true
-                mode.spinControl:SetValue(prefs.spinType)
-                mode.limitControl:SetValue(tostring(prefs.limit))
-                mode.rarityControl:SetValue(prefs.rarity)
-                mode.refreshCatalog(true)
-                mode.setAutoState(false)
-            end
-            if type(data.webhook) == "string" then state.webhook = trim(data.webhook) end
-            if type(data.webhookEnabled) == "boolean" then state.webhookEnabled = data.webhookEnabled end
-            if type(data.autoStart) == "boolean" then state.autoStart = data.autoStart end
-            webhookControl:SetValue(state.webhook)
-            webhookToggle:SetValue(state.webhookEnabled)
-            autoStartControl:SetValue(state.autoStart)
-        end)
-        ready = wasReady
-        if applied then saveState() end
-        if not applied then record("Falha ao aplicar preferencias: " .. tostring(err)) end
-        notify("Diamond Store", applied and "Configuracao carregada. Use Girar automaticamente para iniciar."
-            or "Nao consegui aplicar a configuracao aos controles.", 6)
-    end,
-})
+
+configSection:AddButton({ Name = "Copiar diagnostico", Callback = function()
+    local report = table.concat(diagnostics, "\n")
+    print(report)
+    local clipboard = Environment.setclipboard or sharedEnvironment.setclipboard
+    local copied = type(clipboard) == "function" and pcall(clipboard, report)
+    notify("Diamond Store", copied and "Diagnostico copiado." or "Diagnostico registrado no console.")
+end })
 configSection:AddButton({
     Name = "Parar tudo",
     Callback = function()
         pendingResumeCancelled = true
+        state.stopGeneration = state.stopGeneration + 1
+        state.resumeVersion = ""
         state.unfinished = nil
         controller.autoMode = nil
         controller.requestedMode = nil
@@ -1746,17 +1962,8 @@ configSection:AddButton({
     end,
 })
 
-local resume = state.resumeMode
-local hadSavedSelection = {}
-for _, key in ipairs({ "style", "ability" }) do
-    local mode = modes[key]
-    for i = 1, 4 do
-        if mode.settings.targets[i] ~= "" or (mode.pendingTargets[i] and mode.pendingTargets[i] ~= "") then hadSavedSelection[key] = true end
-    end
-end
-if state.autoStart and not state.paused then
-    controller.autoMode = modes[resume] and resume or (hadSavedSelection[state.lastMode] and state.lastMode or nil)
-end
+controller.autoMode = startupMode
+if startupMode then modes[startupMode].setAutoState(true) end
 saveState()
 
 local function maybeAutoStart()
@@ -1812,6 +2019,7 @@ controller.maintenanceWorker = function()
             local ok, err = pcall(function()
                 for _, key in ipairs({ "style", "ability" }) do
                     local mode = modes[key]
+                    mode.refreshSlots(false)
                     local refreshed, count = pcall(mode.refreshCatalog, false)
                     if not refreshed and not mode.refreshError then
                         mode.refreshError = true
@@ -1837,5 +2045,5 @@ task.delay(2, function()
     controller.loading = false
     lastPreparation = os.clock()
     prepareActiveCatalog()
-    notify("Diamond Store", "Lista da aba escolhida atualizada automaticamente. Escolha ate quatro alvos. A outra tela so sera preparada quando voce a escolher.", 9)
+    notify("Diamond Store", "Auto Spin pronto. Marque ate quatro alvos Secret+ e escolha tipo, slot e limite. Configs permite salvar e carregar suas selecoes.", 9)
 end)

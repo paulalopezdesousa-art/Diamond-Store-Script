@@ -1,5 +1,5 @@
--- DIAMOND_STORE_ENGINE single-mode-v6
--- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
+-- DIAMOND_STORE_ENGINE single-mode-v7
+-- Compatibilidade de retomada: DIAMOND_STORE_ENGINE single-mode-v6; DIAMOND_STORE_ENGINE single-mode-v5; DIAMOND_STORE_ENGINE single-mode-v4; DIAMOND_STORE_ENGINE single-mode-v3; DIAMOND_STORE_ENGINE single-mode-v2.
 -- DIAMOND STORE | Fluxo direto nos resultados claros; confirmacao de alvo e saldo preservada.
 -- Nome em retorno/evento nao anuncia premio: exige consenso estavel da tela e do slot.
 -- Quatro alvos por aba; quantidade 1-100; catalogo atualizavel sem recriar o painel.
@@ -39,7 +39,7 @@ if type(Environment.getgenv) == "function" then
 end
 local logFile = "DiamondStore_diagnostico_" .. tostring(LocalPlayer.UserId) .. ".txt"
 local diagnostics = {}
-local controller = { version = "single-mode-v6", alive = true, connections = {}, dropdowns = {} }
+local controller = { version = "single-mode-v7", alive = true, loading = true, connections = {}, dropdowns = {} }
 
 local logDirty, logScheduled = false, false
 local function flushDiagnostics()
@@ -210,7 +210,7 @@ end
 
 local previous = sharedEnvironment.DiamondStoreController
 if type(previous) == "table" then
-    if previous.alive and previous.version == controller.version and type(previous.IsBusy) == "function" and previous:IsBusy() then
+    if previous.alive and previous.version == controller.version then
         print("[Diamond Store] Esta versao ja esta ativa; mantendo a rodada e o painel existentes.")
         return
     end
@@ -222,7 +222,7 @@ if type(previous) == "table" then
     if type(previous.Destroy) == "function" then pcall(previous.Destroy, previous) end
 end
 
-function controller:IsBusy() return busy or self.rejoining == true or (self.inFlight or 0) > 0 end
+function controller:IsBusy() return self.loading == true or busy or self.rejoining == true or (self.inFlight or 0) > 0 end
 function controller:Stop()
     pendingResumeCancelled = true
     self.autoMode = nil
@@ -248,6 +248,13 @@ function controller:Destroy()
     for _, connection in ipairs(self.connections) do pcall(function() connection:Disconnect() end) end
     self.connections = {}
     if self.Window and type(self.Window.Destroy) == "function" then pcall(self.Window.Destroy, self.Window) end
+end
+
+-- Reserva a execucao antes da requisicao HTTP, que pode ceder a outra copia.
+sharedEnvironment.DiamondStoreController = controller
+local function abandonStartup()
+    controller.loading, controller.alive = false, false
+    if sharedEnvironment.DiamondStoreController == controller then sharedEnvironment.DiamondStoreController = nil end
 end
 
 -- Mesma familia ModernV2 do painel anterior. A fonte fica presa a uma revisao;
@@ -276,10 +283,11 @@ local function loadOriginalUI()
 end
 local ModernV2 = loadOriginalUI()
 if not ModernV2 then
+    abandonStartup()
     warn("[Diamond Store] Nao consegui carregar o painel original. Nenhum giro foi iniciado. Confira a conexao e reexecute.")
     return
 end
-local Window = ModernV2:Window({
+local windowOk, Window = pcall(function() return ModernV2:Window({
     Title = "Diamond Store | Estilos e Habilidades",
     Content = "Volleyball Legends - Edicao Diamond",
     Color = Color3.fromRGB(0, 160, 255),
@@ -289,7 +297,12 @@ local Window = ModernV2:Window({
     ConfigEnabled = false,
     -- A persistencia e controlada abaixo, evitando que toggles salvos disparem giros.
     Config = { ConfigFolder = "DiamondStoreStylesAbilities", AutoSave = false, AutoLoad = false },
-})
+}) end)
+if not windowOk or type(Window) ~= "table" then
+    abandonStartup()
+    warn("[Diamond Store] Falha ao criar o painel. Nenhum giro enviado; reexecute quando a interface estiver disponivel.")
+    return
+end
 controller.Window = Window
 sharedEnvironment.DiamondStoreController = controller
 if type(Window.OnDestroy) == "function" then
@@ -1148,7 +1161,7 @@ local function queueResume()
         return false
     end
     local loader = 'local ok,err=pcall(function() local s=game:HttpGet("' .. SELF_URL .. '"); '
-        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v6",1,true),'
+        .. 'assert(type(s)=="string" and s:find("DIAMOND_STORE_ENGINE single-mode-v7",1,true),'
         .. '"Atualize o arquivo Diamond_Store_AUTOMATICO_CONFIRMADO.lua no GitHub para esta versao."); '
         .. 'local f,e=loadstring(s); assert(f,e); f() end); if not ok then warn("[Diamond Store] Retomada: "..tostring(err)) end'
     local ok, response = pcall(queue, loader)
@@ -1876,29 +1889,45 @@ local catalogElapsed, lastPreparation = 0, -100
 local refreshSignal = RunService.Heartbeat:Connect(function(dt)
     if not controller.alive or controller.rejoining then return end
     catalogElapsed = catalogElapsed + (tonumber(dt) or 0)
-    if catalogElapsed < 1 then return end
-    catalogElapsed = 0
-    for _, key in ipairs({ "style", "ability" }) do
-        local mode = modes[key]
-        local ok, count = pcall(mode.refreshCatalog, false)
-        if not ok and not mode.refreshError then
-            mode.refreshError = true
-            record(mode.plural .. ": " .. tostring(count))
-        elseif ok then mode.refreshError = false end
+    if catalogElapsed >= 1 then
+        catalogElapsed = 0
+        controller.maintenanceRequested = true
     end
-    local wanted = controller.requestedMode or controller.autoMode or controller.catalogRequested
-    if ready and modes[wanted] and not busy and not controller.preparing and not pendingResumeCancelled
-        and os.clock() - lastPreparation >= 5 then
-        lastPreparation = os.clock()
-        task.spawn(prepareActiveCatalog)
-    end
-    maybeAutoStart()
 end)
 table.insert(controller.connections, refreshSignal)
+
+controller.maintenanceWorker = function()
+    while controller.alive do
+        task.wait(0.1)
+        if controller.alive and ready and controller.maintenanceRequested
+            and not busy and not controller.rejoining and not controller.preparing then
+            controller.maintenanceRequested = false
+            local ok, err = pcall(function()
+                for _, key in ipairs({ "style", "ability" }) do
+                    local mode = modes[key]
+                    local refreshed, count = pcall(mode.refreshCatalog, false)
+                    if not refreshed and not mode.refreshError then
+                        mode.refreshError = true
+                        record(mode.plural .. ": " .. tostring(count))
+                    elseif refreshed then mode.refreshError = false end
+                end
+                local wanted = controller.requestedMode or controller.autoMode or controller.catalogRequested
+                if modes[wanted] and not pendingResumeCancelled and os.clock() - lastPreparation >= 5 then
+                    lastPreparation = os.clock()
+                    prepareActiveCatalog()
+                end
+                maybeAutoStart()
+            end)
+            if not ok then record("Manutencao do painel: " .. tostring(err)) end
+        end
+    end
+end
+task.spawn(controller.maintenanceWorker)
 
 task.delay(2, function()
     if not controller.alive then return end
     ready = true
+    controller.loading = false
     lastPreparation = os.clock()
     prepareActiveCatalog()
     notify("Diamond Store", "Lista da aba escolhida atualizada automaticamente. Escolha ate quatro alvos. A outra tela so sera preparada quando voce a escolher.", 9)
